@@ -1,0 +1,10 @@
+{
+  "name": "proof-finder",
+  "label": "Proof Finder",
+  "description": "Lean 4 automated proof discovery harness — warm LSP checks, proof DAG ledger, and lake comparator gate",
+  "version": "0.1.0",
+  "tab": {
+    "hidden": true
+  },
+  "api": "plugin_api.py"
+}

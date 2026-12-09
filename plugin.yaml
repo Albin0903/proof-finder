@@ -1,0 +1,83 @@
+name: proof-finder
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: "Lean 4 proof discovery harness with warm LSP checking, proof DAG ledger, lake comparator verification gate, and live Desktop visualizations."
+author: Nous Research
+license: MIT
+platforms:
+  - linux
+  - macos
+  - windows
+tags:
+  - lean
+  - math
+  - proofs
+  - formal-verification
+  - desktop
+provides_tools:
+  - proof_propose_challenge
+  - proof_create_project
+  - proof_status
+  - lean_check
+  - lean_goal
+  - lean_search
+  - math_python
+  - proof_write_manuscript
+  - proof_review_manuscript
+  - proof_compile_blueprint
+  - proof_record_attempt
+  - proof_decompose
+  - proof_submit_lemma
+  - proof_submit_disproof
+  - proof_verify
+provides_hooks:
+  - kanban_task_completed
+  - kanban_task_blocked
+  - pre_tool_call
+  - post_tool_call
+config_schema:
+  runner_mode:
+    type: str
+    default: "auto"
+    description: "Execution mode for Lean and lake: auto (local on Linux/macOS, WSL on Windows), local, or wsl."
+  wsl_distro:
+    type: str
+    default: "Ubuntu"
+    description: "WSL distribution name used on Windows when runner_mode is auto or wsl (leave empty to use the default WSL distribution)."
+  workspaces_root:
+    type: str
+    default: "~/proof-finder-workspaces"
+    description: "Directory inside the Lean runner environment where proof project workspaces are stored."
+  mathlib_template_dir:
+    type: str
+    default: ""
+    description: "Optional path inside the runner to a prebuilt Lean/Mathlib project whose .lake/packages are hardlinked into new workspaces."
+  lean_toolchain:
+    type: str
+    default: "leanprover/lean4:v4.35.0"
+    description: "Lean 4 toolchain version used when bootstrapping the standalone Mathlib base workspace."
+  default_timeout_seconds:
+    type: int
+    default: 90
+    description: "Default timeout in seconds for warm Lean LSP checks and goals."
+  comparator_timeout_seconds:
+    type: int
+    default: 7200
+    description: "Timeout in seconds for asynchronous lake comparator verification runs (paranoid runs allow at least 14400s)."
+  paper_author_name:
+    type: str
+    default: "Hermes Agent"
+    description: "Default author name for Phase C LaTeX manuscripts and PDF metadata."
+  paper_author_affiliation:
+    type: str
+    default: ""
+    description: "Optional affiliation printed under the author name in Phase C LaTeX manuscripts and PDF metadata."
+  paper_referee_model:
+    type: str
+    default: ""
+    description: "Optional default cross-model referee ID for Phase C paper audits when none is configured on the campaign."
+  paper_referee_provider:
+    type: str
+    default: ""
+    description: "Optional provider for paper_referee_model."
