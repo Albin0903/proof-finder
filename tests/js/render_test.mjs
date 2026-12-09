@@ -113,9 +113,10 @@ const transformed = src
   .replace(/import\s+\{([\s\S]*?)\}\s+from\s+['"]@hermes\/plugin-sdk['"]/g, 'const {$1} = __sdk')
   .replace(/import\s+\{([\s\S]*?)\}\s+from\s+['"]react['"]/g, 'const {$1} = __react')
   .replace(/import\s+\{([\s\S]*?)\}\s+from\s+['"]react\/jsx-runtime['"]/g, 'const {$1} = __jsx')
+  .replace(/export\s+function\s+layoutProofDagRadial/g, 'function layoutProofDagRadial')
   .replace(/export\s+function\s+layoutProofDag/g, 'function layoutProofDag')
   .replace(/export\s+default\s+/g, 'const __default = ')
-  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag;\n'
+  + '\n__out.default = __default; __out.layoutProofDag = layoutProofDag; __out.layoutProofDagRadial = layoutProofDagRadial; __out.wrapLemmaName = wrapLemmaName;\n'
 
 const __out = {}
 vm.runInNewContext(transformed, { __sdk: sdkStub, __react: reactStub, __jsx: jsxStub, __out, console, Math, Map, Set, Array, Number, String, Object, Boolean, Date, encodeURIComponent })
@@ -171,9 +172,58 @@ assert.equal(byId['p:h2'].layer, 1)
 assert.equal(byId['p:leaf'].layer, 2)
 assert.ok(byId['p:h1'].x + byId['p:h1'].w <= byId['p:h2'].x, 'sibling nodes should not overlap')
 
+// 6. Verify wrapLemmaName breaks CamelCase without overflowing maxLine.
+const camelLines = __out.wrapLemmaName('DeterministicFactoringL12AlmostAllUniformRunSimulation', 21)
+assert.ok(camelLines.length <= 2, 'wrapLemmaName should emit at most 2 lines')
+for (const ln of camelLines) {
+  assert.ok(ln.length <= 21, `wrapped line overflowed maxLine=21: ${ln}`)
+}
+
+// 7. Stress-test radial constellation layout on a 290-node multi-ring proof DAG.
+const bigLemmas = [{ id: 'big:root', name: 'main_theorem', is_root: true, status: 'proved', attempts_count: 1 }]
+const bigDeps = []
+for (let i = 1; i <= 10; i += 1) {
+  bigLemmas.push({ id: `big:l1_${i}`, name: `StageHub${i}`, is_root: false, status: 'proved', attempts_count: 1 })
+  bigDeps.push({ parent: 'big:root', child: `big:l1_${i}` })
+}
+for (let i = 1; i <= 80; i += 1) {
+  bigLemmas.push({ id: `big:l2_${i}`, name: `MidEngineLemma${i}`, is_root: false, status: 'proved', attempts_count: 1 })
+  bigDeps.push({ parent: `big:l1_${((i - 1) % 10) + 1}`, child: `big:l2_${i}` })
+  if (i % 5 === 0) bigDeps.push({ parent: `big:l1_${(i % 10) + 1}`, child: `big:l2_${i}` })
+}
+for (let i = 1; i <= 199; i += 1) {
+  bigLemmas.push({ id: `big:l3_${i}`, name: `LeafHelperModule${i}`, is_root: false, status: i === 199 ? 'working' : 'proved', attempts_count: 1 })
+  bigDeps.push({ parent: `big:l2_${((i - 1) % 80) + 1}`, child: `big:l3_${i}` })
+}
+const rad = __out.layoutProofDagRadial(bigLemmas, bigDeps, 800)
+assert.equal(rad.mode, 'radial')
+assert.equal(rad.compact, true, '290-node radial graph should activate compact constellation mode')
+assert.equal(rad.nodes.length, 290)
+assert.equal(rad.edges.length, bigDeps.length)
+assert.equal(rad.width, rad.height, 'radial constellation canvas should keep 1:1 circular aspect ratio')
+const radById = Object.fromEntries(rad.nodes.map(n => [n.lemma.id, n]))
+assert.equal(radById['big:root'].cx, rad.cx, 'single root theorem should sit at radial center X')
+assert.equal(radById['big:root'].cy, rad.cy, 'single root theorem should sit at radial center Y')
+for (const n of rad.nodes) {
+  assert.ok(Number.isFinite(n.cx) && Number.isFinite(n.cy), `NaN radial coordinate for ${n.lemma.id}`)
+}
+for (const e of rad.edges) {
+  assert.ok(typeof e.d === 'string' && e.d.startsWith('M '), `invalid radial edge path: ${e.key}`)
+}
+// Verify zero center-to-center dot collisions across all 290 nodes.
+for (let i = 0; i < rad.nodes.length; i += 1) {
+  for (let j = i + 1; j < rad.nodes.length; j += 1) {
+    const a = rad.nodes[i]
+    const b = rad.nodes[j]
+    const dist = Math.hypot(a.cx - b.cx, a.cy - b.cy)
+    assert.ok(dist >= a.r + b.r - 0.5, `radial nodes overlap: ${a.lemma.id} and ${b.lemma.id} (dist=${dist.toFixed(1)})`)
+  }
+}
+
 console.log('desktop/plugin.js checks passed:', {
   areas: [...areas],
   eventListeners: stubEvents.length,
   queryCount: queryBlocks.length,
-  dagSize: `${dag.width}x${dag.height}`
+  dagSize: `${dag.width}x${dag.height}`,
+  radial290Size: `${rad.width}x${rad.height} (${rad.rings.length} rings)`
 })

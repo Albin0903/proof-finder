@@ -124,23 +124,33 @@ function formatEpochAgo(sec) {
 }
 
 /**
- * Compute deterministic layered positions for a proof DAG (roots at layer 0,
- * child dependencies below), wrapping wide layers into neat sub-rows of max 6
- * nodes so large graphs stay compact and readable. Pure function.
+ * Shortest angular difference in [-PI, PI] from a to b.
+ */
+function angleDelta(a, b) {
+  let d = b - a
+  while (d > Math.PI) d -= Math.PI * 2
+  while (d < -Math.PI) d += Math.PI * 2
+  return d
+}
+
+/**
+ * Compute deterministic Sugiyama-ordered layered positions for a proof DAG
+ * (roots at layer 0, child dependencies below), using barycenter ordering to
+ * cut edge crossings and adaptive column wrapping for wide layers. Pure function.
  */
 export function layoutProofDag(lemmas, deps, containerWidth) {
   const width = Math.max(420, Number(containerWidth) || 680)
   const nodeW = 196
   const nodeH = 66
-  const gapX = 24
-  const gapY = 46
+  const gapX = 22
+  const gapY = 48
   const subGapY = 18
   const padX = 24
   const padY = 24
-  const maxCols = 6
+  const maxCols = lemmas && lemmas.length > 80 ? 10 : lemmas && lemmas.length > 36 ? 8 : 6
 
   if (!Array.isArray(lemmas) || lemmas.length === 0) {
-    return { nodes: [], edges: [], width, height: 180 }
+    return { mode: 'layered', compact: false, nodes: [], edges: [], rings: [], width, height: 180, cx: width / 2, cy: 90 }
   }
 
   const byId = new Map(lemmas.map(l => [l.id, l]))
@@ -188,6 +198,38 @@ export function layoutProofDag(lemmas, deps, containerWidth) {
   }
   const sortedLevels = [...layers.keys()].sort((a, b) => a - b)
 
+  // 2-pass barycenter crossing reduction across layers.
+  const orderIndex = new Map()
+  for (const lv of sortedLevels) {
+    layers.get(lv).forEach((l, i) => orderIndex.set(l.id, i))
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (let li = 1; li < sortedLevels.length; li += 1) {
+      const row = layers.get(sortedLevels[li])
+      row.sort((a, b) => {
+        const pa = parentsOf.get(a.id) || []
+        const pb = parentsOf.get(b.id) || []
+        const ba = pa.length ? pa.reduce((s, id) => s + (orderIndex.get(id) ?? 0), 0) / pa.length : orderIndex.get(a.id) ?? 0
+        const bb = pb.length ? pb.reduce((s, id) => s + (orderIndex.get(id) ?? 0), 0) / pb.length : orderIndex.get(b.id) ?? 0
+        if (Math.abs(ba - bb) > 1e-6) return ba - bb
+        return (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0)
+      })
+      row.forEach((l, i) => orderIndex.set(l.id, i))
+    }
+    for (let li = sortedLevels.length - 2; li >= 0; li -= 1) {
+      const row = layers.get(sortedLevels[li])
+      row.sort((a, b) => {
+        const ca = childrenOf.get(a.id) || []
+        const cb = childrenOf.get(b.id) || []
+        const ba = ca.length ? ca.reduce((s, id) => s + (orderIndex.get(id) ?? 0), 0) / ca.length : orderIndex.get(a.id) ?? 0
+        const bb = cb.length ? cb.reduce((s, id) => s + (orderIndex.get(id) ?? 0), 0) / cb.length : orderIndex.get(b.id) ?? 0
+        if (Math.abs(ba - bb) > 1e-6) return ba - bb
+        return (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0)
+      })
+      row.forEach((l, i) => orderIndex.set(l.id, i))
+    }
+  }
+
   // Wrap any wide layer (>maxCols) into tidy horizontal sub-rows.
   const levelChunks = new Map()
   let maxRowW = width
@@ -215,7 +257,21 @@ export function layoutProofDag(lemmas, deps, containerWidth) {
       const y = curY + subIdx * (nodeH + subGapY)
       chunk.forEach((lemma, idx) => {
         const x = startX + idx * (nodeW + gapX)
-        const node = { lemma, x, y, w: nodeW, h: nodeH, layer: lv }
+        const node = {
+          lemma,
+          x,
+          y,
+          w: nodeW,
+          h: nodeH,
+          cx: x + nodeW / 2,
+          cy: y + nodeH / 2,
+          r: 8,
+          angle: 0,
+          radius: 0,
+          layer: lv,
+          inDeg: (parentsOf.get(lemma.id) || []).length,
+          outDeg: (childrenOf.get(lemma.id) || []).length
+        }
         posById.set(lemma.id, node)
         nodes.push(node)
       })
@@ -228,18 +284,354 @@ export function layoutProofDag(lemmas, deps, containerWidth) {
     const p = posById.get(e.parent)
     const c = posById.get(e.child)
     if (!p || !c) continue
+    const x1 = p.x + p.w / 2
+    const y1 = p.y + p.h
+    const x2 = c.x + c.w / 2
+    const y2 = c.y
+    const midY = (y1 + y2) / 2
     edges.push({
       key: `${e.parent}->${e.child}`,
-      x1: p.x + p.w / 2,
-      y1: p.y + p.h,
-      x2: c.x + c.w / 2,
-      y2: c.y,
+      parent: e.parent,
+      child: e.child,
+      x1,
+      y1,
+      x2,
+      y2,
+      d: `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`,
       childStatus: c.lemma.status
     })
   }
 
   const height = Math.max(200, curY - gapY + padY)
-  return { nodes, edges, width: maxRowW, height }
+  return { mode: 'layered', compact: false, nodes, edges, rings: [], width: maxRowW, height, cx: maxRowW / 2, cy: height / 2 }
+}
+
+/**
+ * Concentric radial constellation layout centered on the root theorem(s).
+ * Uses shortest BFS ring depth, subtree-weighted angular wedges, 2-pass circular
+ * barycenter ordering, staggered sub-bands for crowded rings, and bundled radial
+ * Bezier arcs so 100-350+ lemma DAGs stay compact, circular, and readable. Pure function.
+ */
+export function layoutProofDagRadial(lemmas, deps, containerWidth) {
+  const minDim = Math.max(540, Number(containerWidth) || 720)
+  if (!Array.isArray(lemmas) || lemmas.length === 0) {
+    return { mode: 'radial', compact: false, nodes: [], edges: [], rings: [], width: minDim, height: 420, cx: minDim / 2, cy: 210 }
+  }
+
+  const byId = new Map(lemmas.map(l => [l.id, l]))
+  const childrenOf = new Map()
+  const parentsOf = new Map()
+  for (const l of lemmas) {
+    childrenOf.set(l.id, [])
+    parentsOf.set(l.id, [])
+  }
+  for (const e of deps || []) {
+    if (byId.has(e.parent) && byId.has(e.child)) {
+      childrenOf.get(e.parent).push(e.child)
+      parentsOf.get(e.child).push(e.parent)
+    }
+  }
+
+  const explicitRoots = lemmas.filter(l => l.is_root)
+  const roots = explicitRoots.length > 0 ? explicitRoots : lemmas.filter(l => parentsOf.get(l.id).length === 0)
+  const startRoots = roots.length > 0 ? roots : [lemmas[0]]
+
+  // Shortest-path BFS ring depth from root theorem(s) creates tight, legible concentric shells.
+  const depthOf = new Map()
+  const treeParent = new Map()
+  const treeKids = new Map(lemmas.map(l => [l.id, []]))
+  const bfsQueue = []
+  for (const r of startRoots) {
+    if (!depthOf.has(r.id)) {
+      depthOf.set(r.id, 0)
+      bfsQueue.push(r.id)
+    }
+  }
+  let head = 0
+  while (head < bfsQueue.length) {
+    const cur = bfsQueue[head++]
+    const d = depthOf.get(cur)
+    for (const ch of childrenOf.get(cur) || []) {
+      if (!depthOf.has(ch)) {
+        depthOf.set(ch, d + 1)
+        treeParent.set(ch, cur)
+        treeKids.get(cur).push(ch)
+        bfsQueue.push(ch)
+      }
+    }
+  }
+  let maxDepth = 0
+  for (const d of depthOf.values()) if (d > maxDepth) maxDepth = d
+  const detached = lemmas.filter(l => !depthOf.has(l.id))
+  if (detached.length > 0) {
+    const outer = maxDepth + 1
+    for (const l of detached) depthOf.set(l.id, outer)
+    maxDepth = outer
+  }
+
+  // Subtree weights on the spanning tree so big proof branches claim proportional angular wedges.
+  const weightOf = new Map()
+  const computeWeight = id => {
+    if (weightOf.has(id)) return weightOf.get(id)
+    const kids = treeKids.get(id) || []
+    let w = 1
+    for (const k of kids) w += computeWeight(k)
+    weightOf.set(id, w)
+    return w
+  }
+  for (const r of startRoots) computeWeight(r.id)
+
+  const angleOf = new Map()
+  const assignWedge = (id, a0, a1) => {
+    const mid = (a0 + a1) / 2
+    angleOf.set(id, mid)
+    const kids = treeKids.get(id) || []
+    if (kids.length === 0) return
+    const totalW = kids.reduce((s, k) => s + (weightOf.get(k) || 1), 0) || 1
+    let cur = a0
+    for (const k of kids) {
+      const span = ((a1 - a0) * (weightOf.get(k) || 1)) / totalW
+      assignWedge(k, cur, cur + span)
+      cur += span
+    }
+  }
+  const totalRootW = startRoots.reduce((s, r) => s + (weightOf.get(r.id) || 1), 0) || 1
+  let rootAngle = -Math.PI / 2
+  for (const r of startRoots) {
+    const span = (Math.PI * 2 * (weightOf.get(r.id) || 1)) / totalRootW
+    assignWedge(r.id, rootAngle, rootAngle + span)
+    rootAngle += span
+  }
+  if (detached.length > 0) {
+    detached.forEach((l, idx) => {
+      angleOf.set(l.id, -Math.PI / 2 + (Math.PI * 2 * idx) / detached.length)
+    })
+  }
+
+  // Group into concentric rings and refine angular ordering by circular neighbor barycenter,
+  // preserving proportional tree-wedge angles (only separating locally crowded neighbors)
+  // so every branch radiates straight outward from its parent without spiral shear.
+  const ringMap = new Map()
+  for (const l of lemmas) {
+    const d = depthOf.get(l.id) ?? 0
+    if (!ringMap.has(d)) ringMap.set(d, [])
+    ringMap.get(d).push(l)
+  }
+  const sortedRings = [...ringMap.keys()].sort((a, b) => a - b)
+
+  const normAngle = a => {
+    let x = (a + Math.PI / 2) % (Math.PI * 2)
+    if (x < 0) x += Math.PI * 2
+    return x
+  }
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const d of sortedRings) {
+      if (d === 0) continue
+      const row = ringMap.get(d)
+      const targetAngle = new Map()
+      for (const l of row) {
+        const nbrs = [...(parentsOf.get(l.id) || []), ...(childrenOf.get(l.id) || [])].filter(id => angleOf.has(id))
+        const orig = angleOf.get(l.id) ?? -Math.PI / 2
+        if (nbrs.length === 0) {
+          targetAngle.set(l.id, orig)
+        } else {
+          let sx = 0
+          let sy = 0
+          for (const nid of nbrs) {
+            const w = (depthOf.get(nid) ?? d) < d ? 2.4 : 0.6
+            const a = angleOf.get(nid)
+            sx += w * Math.cos(a)
+            sy += w * Math.sin(a)
+          }
+          const mean = Math.hypot(sx, sy) > 1e-6 ? Math.atan2(sy, sx) : orig
+          targetAngle.set(l.id, orig + 0.5 * angleDelta(orig, mean))
+        }
+      }
+      row.sort((a, b) => normAngle(targetAngle.get(a.id) ?? 0) - normAngle(targetAngle.get(b.id) ?? 0))
+      for (const l of row) angleOf.set(l.id, targetAngle.get(l.id) ?? angleOf.get(l.id) ?? 0)
+    }
+  }
+
+  // Adaptive mode: full cards for <=26 visible nodes; constellation hubs+dots for dense proofs.
+  const compact = lemmas.length > 26
+  const cardW = 148
+  const cardH = 44
+  const maxPerBand = compact ? 44 : 16
+  const subBandStep = compact ? 26 : 58
+  const minRingGap = compact ? 76 : 112
+
+  const radiusOf = new Map()
+  const rings = []
+  let prevOuterR = 0
+
+  for (const d of sortedRings) {
+    const row = ringMap.get(d)
+    const count = row.length
+    if (d === 0 && count === 1) {
+      radiusOf.set(row[0].id, 0)
+      prevOuterR = compact ? 56 : cardW * 0.58
+      continue
+    }
+    const bands = Math.max(1, Math.ceil(count / maxPerBand))
+    const perBand = Math.ceil(count / bands)
+    const minArc = compact ? (d === 1 ? 40 : 26) : 162
+    const minRFromArc = (perBand * minArc) / (Math.PI * 2)
+    const baseR = d === 0
+      ? Math.max(compact ? 48 : 108, minRFromArc)
+      : Math.max(prevOuterR + minRingGap, minRFromArc)
+
+    const bandCenterR = baseR + ((bands - 1) * subBandStep) / 2
+    rings.push({ depth: d, radius: bandCenterR, innerR: baseR, outerR: baseR + (bands - 1) * subBandStep, count })
+
+    // Split into staggered sub-bands and relax each sub-band's angles locally around desired
+    // parent-aligned angles so branches radiate cleanly outward with guaranteed arc separation.
+    const bandBuckets = Array.from({ length: bands }, () => [])
+    row.forEach((l, i) => bandBuckets[i % bands].push(l))
+    bandBuckets.forEach((bucket, band) => {
+      const m = bucket.length
+      if (m === 0) return
+      const rBand = baseR + band * subBandStep
+      const minGap = Math.min((Math.PI * 2) / m, minArc / Math.max(1, rBand))
+      // Unwrap target angles into [0, 2*PI) in sorted order, then relax + exact-clamp to guarantee >= minGap.
+      const angs = bucket.map(l => normAngle(angleOf.get(l.id) ?? 0))
+      for (let relax = 0; relax < 28; relax += 1) {
+        let moved = false
+        for (let i = 0; i < m; i += 1) {
+          const j = (i + 1) % m
+          let gap = angs[j] - angs[i]
+          if (j === 0) gap += Math.PI * 2
+          if (gap < minGap) {
+            const push = (minGap - gap) * 0.55
+            angs[i] -= push
+            angs[j] += push
+            moved = true
+          }
+        }
+        if (!moved) break
+      }
+      // Hard forward sweep guarantee in case a single dense sector saturated 28 passes.
+      for (let i = 1; i < m; i += 1) {
+        if (angs[i] < angs[i - 1] + minGap) angs[i] = angs[i - 1] + minGap
+      }
+      const totalSpan = angs[m - 1] - angs[0]
+      const maxSpan = Math.PI * 2 - minGap
+      if (totalSpan > maxSpan && m > 1) {
+        const start = angs[0]
+        for (let i = 0; i < m; i += 1) {
+          angs[i] = start + ((angs[i] - start) * maxSpan) / totalSpan
+        }
+      }
+      bucket.forEach((l, i) => {
+        angleOf.set(l.id, angs[i] - Math.PI / 2)
+        radiusOf.set(l.id, rBand)
+      })
+    })
+    prevOuterR = baseR + (bands - 1) * subBandStep
+  }
+
+  const labelPad = compact ? 115 : cardW * 0.65 + 36
+  const outerBound = Math.max(220, prevOuterR + labelPad)
+  const canvasSize = Math.max(minDim, Math.ceil(outerBound * 2))
+  const cx = canvasSize / 2
+  const cy = canvasSize / 2
+
+  const posById = new Map()
+  const nodes = []
+  for (const l of lemmas) {
+    const d = depthOf.get(l.id) ?? 0
+    const rad = radiusOf.get(l.id) ?? 0
+    const ang = angleOf.get(l.id) ?? 0
+    const nx = cx + rad * Math.cos(ang)
+    const ny = cy + rad * Math.sin(ang)
+    const inDeg = (parentsOf.get(l.id) || []).length
+    const outDeg = (childrenOf.get(l.id) || []).length
+    const deg = inDeg + outDeg
+    const dotR = l.is_root || d === 0
+      ? 14
+      : l.isCluster
+        ? 11
+        : deg >= 8
+          ? 8.5
+          : deg >= 4
+            ? 6.8
+            : 5.2
+    const w = compact ? dotR * 2 : cardW
+    const h = compact ? dotR * 2 : cardH
+    const node = {
+      lemma: l,
+      x: nx - w / 2,
+      y: ny - h / 2,
+      w,
+      h,
+      cx: nx,
+      cy: ny,
+      r: dotR,
+      angle: ang,
+      radius: rad,
+      layer: d,
+      inDeg,
+      outDeg
+    }
+    posById.set(l.id, node)
+    nodes.push(node)
+  }
+
+  // Hierarchical edge bundling: pull cubic Bezier control points softly along radial spokes.
+  const edges = []
+  for (const e of deps || []) {
+    const p = posById.get(e.parent)
+    const c = posById.get(e.child)
+    if (!p || !c) continue
+    const x1 = p.cx
+    const y1 = p.cy
+    const x2 = c.cx
+    const y2 = c.cy
+    let dPath
+    if (p.radius < 1) {
+      const midR = c.radius * 0.45
+      const mx = cx + midR * Math.cos(c.angle)
+      const my = cy + midR * Math.sin(c.angle)
+      dPath = `M ${x1} ${y1} Q ${mx} ${my}, ${x2} ${y2}`
+    } else {
+      const da = angleDelta(p.angle, c.angle)
+      const rSpan = c.radius - p.radius
+      // Bundle long cross-ring chords slightly inward so they never slash straight across hubs.
+      const sag = Math.min(48, Math.abs(da) * 18)
+      const r1 = Math.max(18, p.radius + rSpan * 0.34 - sag * 0.35)
+      const r2 = Math.max(18, p.radius + rSpan * 0.68 - sag * 0.35)
+      const a1 = p.angle + da * 0.22
+      const a2 = p.angle + da * 0.78
+      const c1x = cx + r1 * Math.cos(a1)
+      const c1y = cy + r1 * Math.sin(a1)
+      const c2x = cx + r2 * Math.cos(a2)
+      const c2y = cy + r2 * Math.sin(a2)
+      dPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`
+    }
+    edges.push({
+      key: `${e.parent}->${e.child}`,
+      parent: e.parent,
+      child: e.child,
+      x1,
+      y1,
+      x2,
+      y2,
+      d: dPath,
+      childStatus: c.lemma.status
+    })
+  }
+
+  return {
+    mode: 'radial',
+    compact,
+    nodes,
+    edges,
+    rings,
+    width: canvasSize,
+    height: canvasSize,
+    cx,
+    cy
+  }
 }
 
 /**
@@ -394,20 +786,25 @@ function lemmaMatchesActiveTargets(lemma, activeTargets) {
 function wrapLemmaName(name, maxLine = 20) {
   const s = String(name || '')
   if (s.length <= maxLine) return [s]
-  const parts = s.split('_')
+  // Split cleanly on underscores, dots, or CamelCase transitions so long module/theorem names never overflow cards.
+  const tokens = s.split(/(?<=_)|(?<=\.)|(?<=[a-z0-9])(?=[A-Z])/).filter(Boolean)
   let line1 = ''
   let i = 0
-  while (i < parts.length) {
-    const next = line1 ? `${line1}_${parts[i]}` : parts[i]
-    if (next.length > maxLine && line1) break
-    line1 = next
+  while (i < tokens.length) {
+    const candidate = line1 + tokens[i]
+    if (candidate.length > maxLine && line1) break
+    if (candidate.length > maxLine) {
+      line1 = candidate.slice(0, maxLine)
+      const leftover = candidate.slice(maxLine)
+      const rest = leftover + tokens.slice(i + 1).join('')
+      const line2 = rest.length > maxLine ? `${rest.slice(0, maxLine - 1)}…` : rest
+      return line2 ? [line1, line2] : [line1]
+    }
+    line1 = candidate
     i += 1
   }
-  if (!line1) {
-    return [s.slice(0, maxLine), s.slice(maxLine, maxLine * 2 - 1) + (s.length > maxLine * 2 - 1 ? '…' : '')]
-  }
-  const rest = parts.slice(i).join('_')
-  if (!rest) return [line1]
+  const rest = tokens.slice(i).join('')
+  if (!rest) return [line1.length > maxLine ? `${line1.slice(0, maxLine - 1)}…` : line1]
   const line2 = rest.length > maxLine ? `${rest.slice(0, maxLine - 1)}…` : rest
   return [line1, line2]
 }
@@ -522,9 +919,12 @@ function formatTokens(tok) {
 function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], campaignRunning = false }) {
   const wrapRef = useRef(null)
   const svgRef = useRef(null)
-  const [boxWidth, setBoxWidth] = useState(680)
+  const [boxWidth, setBoxWidth] = useState(720)
   const [view, setView] = useState({ zoom: 1, panX: 0, panY: 0 })
   const [collapsedParents, setCollapsedParents] = useState(() => new Set())
+  const [layoutChoice, setLayoutChoice] = useState('auto')
+  const [hoveredId, setHoveredId] = useState(null)
+  const [filterText, setFilterText] = useState('')
   const autoCollapsedKeyRef = useRef('')
   const dragRef = useRef(null)
 
@@ -550,6 +950,9 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
     if (!projectKey || !lemmas) return
     if (autoCollapsedKeyRef.current !== projectKey) {
       autoCollapsedKeyRef.current = projectKey
+      setHoveredId(null)
+      setFilterText('')
+      setView({ zoom: 1, panX: 0, panY: 0 })
       if (lemmas.length > 20 && analysis.provedKidsByParent.size > 0) {
         setCollapsedParents(new Set(analysis.provedKidsByParent.keys()))
       } else {
@@ -563,9 +966,86 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
     [lemmas, deps, collapsedParents, analysis]
   )
 
-  const layout = useMemo(() => layoutProofDag(visibleLemmas, visibleDeps, boxWidth), [visibleLemmas, visibleDeps, boxWidth])
+  const activeMode = layoutChoice === 'auto'
+    ? (visibleLemmas.length > 16 ? 'radial' : 'layered')
+    : layoutChoice
+
+  const layout = useMemo(
+    () => (activeMode === 'radial'
+      ? layoutProofDagRadial(visibleLemmas, visibleDeps, boxWidth)
+      : layoutProofDag(visibleLemmas, visibleDeps, boxWidth)),
+    [activeMode, visibleLemmas, visibleDeps, boxWidth]
+  )
   const layoutRef = useRef(layout)
   layoutRef.current = layout
+
+  // Build adjacency & transitive focus chain for hover/selection spotlighting.
+  const graphAdj = useMemo(() => {
+    const kids = new Map()
+    const pars = new Map()
+    const nodeById = new Map()
+    for (const n of layout.nodes) {
+      kids.set(n.lemma.id, [])
+      pars.set(n.lemma.id, [])
+      nodeById.set(n.lemma.id, n)
+    }
+    for (const e of layout.edges) {
+      if (kids.has(e.parent) && pars.has(e.child)) {
+        kids.get(e.parent).push(e.child)
+        pars.get(e.child).push(e.parent)
+      }
+    }
+    return { kids, pars, nodeById }
+  }, [layout.nodes, layout.edges])
+
+  const focusId = hoveredId && graphAdj.nodeById.has(hoveredId)
+    ? hoveredId
+    : (selectedId && graphAdj.nodeById.has(selectedId) ? selectedId : null)
+
+  const focusInfo = useMemo(() => {
+    if (!focusId) return null
+    const direct = new Set([focusId])
+    for (const p of graphAdj.pars.get(focusId) || []) direct.add(p)
+    for (const c of graphAdj.kids.get(focusId) || []) direct.add(c)
+
+    const ancestors = new Set([focusId])
+    const aStack = [focusId]
+    while (aStack.length > 0) {
+      const cur = aStack.pop()
+      for (const p of graphAdj.pars.get(cur) || []) {
+        if (!ancestors.has(p)) {
+          ancestors.add(p)
+          aStack.push(p)
+        }
+      }
+    }
+
+    const descendants = new Set([focusId])
+    const dStack = [focusId]
+    while (dStack.length > 0) {
+      const cur = dStack.pop()
+      for (const c of graphAdj.kids.get(cur) || []) {
+        if (!descendants.has(c)) {
+          descendants.add(c)
+          dStack.push(c)
+        }
+      }
+    }
+
+    const allInChain = new Set([...ancestors, ...descendants])
+    return { focusId, direct, ancestors, descendants, allInChain }
+  }, [focusId, graphAdj])
+
+  const searchMatches = useMemo(() => {
+    const q = filterText.trim().toLowerCase()
+    if (!q) return null
+    const set = new Set()
+    for (const n of layout.nodes) {
+      const hay = `${n.lemma.name || ''} ${n.lemma.module_path || ''}`.toLowerCase()
+      if (hay.includes(q)) set.add(n.lemma.id)
+    }
+    return set
+  }, [filterText, layout.nodes])
 
   const toggleBranch = parentId => {
     setCollapsedParents(prev => {
@@ -583,8 +1063,12 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
     setCollapsedParents(new Set())
     setView({ zoom: 1, panX: 0, panY: 0 })
   }
+  const switchLayoutMode = nextMode => {
+    setLayoutChoice(nextMode)
+    setView({ zoom: 1, panX: 0, panY: 0 })
+  }
 
-  const clampZoom = z => Math.max(0.45, Math.min(3.5, Number(z.toFixed(3))))
+  const clampZoom = z => Math.max(0.25, Math.min(6.0, Number(z.toFixed(3))))
 
   // Google-Maps-style non-passive wheel zoom anchored right under the mouse cursor.
   useEffect(() => {
@@ -605,7 +1089,6 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
         const oldH = curLayout.height / prev.zoom
         const oldX = (curLayout.width - oldW) / 2 - prev.panX
         const oldY = (curLayout.height - oldH) / 2 - prev.panY
-        // World coordinates directly under the cursor before zoom.
         const wx = oldX + fx * oldW
         const wy = oldY + fy * oldH
         const newW = curLayout.width / nextZoom
@@ -635,6 +1118,16 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
   const zoomBy = factor =>
     setView(prev => ({ ...prev, zoom: clampZoom(prev.zoom * factor) }))
 
+  const focusOnNode = node => {
+    if (!node) return
+    const targetZoom = layout.compact ? 2.6 : 1.7
+    setView({
+      zoom: targetZoom,
+      panX: layout.width / 2 - node.cx,
+      panY: layout.height / 2 - node.cy
+    })
+  }
+
   const focusActive = () => {
     const targets = layout.nodes.filter(
       n => lemmaMatchesActiveTargets(n.lemma, activeTargets) || n.lemma.status === 'working' || n.lemma.status === 'open'
@@ -643,30 +1136,33 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
       resetView()
       return
     }
-    const cx = targets.reduce((s, n) => s + n.x + n.w / 2, 0) / targets.length
-    const cy = targets.reduce((s, n) => s + n.y + n.h / 2, 0) / targets.length
-    const targetZoom = layout.nodes.length > 10 ? 1.65 : 1.3
+    const cx = targets.reduce((s, n) => s + n.cx, 0) / targets.length
+    const cy = targets.reduce((s, n) => s + n.cy, 0) / targets.length
+    const targetZoom = layout.nodes.length > 24 ? 2.1 : layout.nodes.length > 10 ? 1.65 : 1.3
     setView({
       zoom: targetZoom,
-      panX: (layout.width / 2 - cx) * 0.9,
-      panY: (layout.height / 2 - cy) * 0.9
+      panX: (layout.width / 2 - cx) * 0.92,
+      panY: (layout.height / 2 - cy) * 0.92
     })
   }
 
   const onPointerDown = e => {
     if (e.button !== 0) return
     if (e.target && e.target.closest && e.target.closest('g[role="button"]')) return
-    dragRef.current = { x: e.clientX, y: e.clientY, px: view.panX, py: view.panY }
+    dragRef.current = { x: e.clientX, y: e.clientY, px: view.panX, py: view.panY, moved: false }
   }
   const onPointerMove = e => {
     const drag = dragRef.current
     if (!drag) return
+    const dx = e.clientX - drag.x
+    const dy = e.clientY - drag.y
+    if (Math.hypot(dx, dy) > 3) drag.moved = true
     const svg = svgRef.current
     const rect = svg ? svg.getBoundingClientRect() : null
     const scaleX = rect && rect.width ? (layout.width / view.zoom) / rect.width : 1 / view.zoom
     const scaleY = rect && rect.height ? (layout.height / view.zoom) / rect.height : 1 / view.zoom
-    const nextPanX = drag.px + (e.clientX - drag.x) * scaleX
-    const nextPanY = drag.py + (e.clientY - drag.y) * scaleY
+    const nextPanX = drag.px + dx * scaleX
+    const nextPanY = drag.py + dy * scaleY
     setView(prev => ({ ...prev, panX: nextPanX, panY: nextPanY }))
   }
   const onPointerUp = () => {
@@ -704,11 +1200,17 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
   const vbH = layout.height / view.zoom
   const vbX = (layout.width - vbW) / 2 - view.panX
   const vbY = (layout.height - vbH) / 2 - view.panY
+  const reduceMotion = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+
+  const edgeCount = layout.edges.length
+  const baseEdgeOpacity = edgeCount > 180 ? 0.11 : edgeCount > 80 ? 0.17 : edgeCount > 28 ? 0.30 : 0.68
+  const showAmbientArrows = edgeCount <= 48 && !layout.compact
+  const focusedNode = focusId ? graphAdj.nodeById.get(focusId) : null
 
   return jsxs('div', {
     ref: wrapRef,
-    className: 'w-full rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/40 p-2',
-    style: { width: '100%', minHeight: '300px', overflow: 'hidden' },
+    className: 'relative w-full rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/40 p-2',
+    style: { width: '100%', minHeight: '340px', overflow: 'hidden' },
     children: [
       jsxs('div', {
         className: 'mb-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[0.7rem] text-(--ui-text-tertiary)',
@@ -719,12 +1221,60 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
               jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [jsx(ColorDot, { tone: 'good' }), 'Proved'] }),
               jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [jsx(ColorDot, { tone: 'warn' }), 'Working'] }),
               jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [jsx(ColorDot, { tone: 'muted' }), 'Open'] }),
-              jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [jsx(ColorDot, { tone: 'bad' }), 'Disproved / Blocked'] })
+              jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [jsx(ColorDot, { tone: 'bad' }), 'Disproved / Blocked'] }),
+              jsx('span', {
+                className: 'font-mono text-[0.68rem] tabular-nums text-(--ui-text-quaternary)',
+                children: `${visibleLemmas.length}${hiddenCount > 0 ? ` (+${hiddenCount} collapsed)` : ''} nodes · ${edgeCount} edges`
+              })
             ]
           }),
           jsxs('div', {
-            className: 'flex items-center gap-1',
+            className: 'flex flex-wrap items-center gap-1',
             children: [
+              jsx(Input, {
+                value: filterText,
+                onChange: e => setFilterText(e.target.value),
+                onKeyDown: e => {
+                  if (e.key === 'Enter' && searchMatches && searchMatches.size > 0) {
+                    const firstId = [...searchMatches][0]
+                    const node = graphAdj.nodeById.get(firstId)
+                    if (node) {
+                      onSelect(firstId)
+                      focusOnNode(node)
+                    }
+                  } else if (e.key === 'Escape') {
+                    setFilterText('')
+                  }
+                },
+                placeholder: 'Filter lemmas…',
+                'aria-label': 'Filter lemmas in proof graph',
+                style: { width: '132px', height: '24px', fontSize: '11px', padding: '0 8px' }
+              }),
+              searchMatches
+                ? jsx('span', {
+                    className: 'px-1 font-mono text-[0.68rem] tabular-nums text-(--ui-text-secondary)',
+                    children: `${searchMatches.size}/${layout.nodes.length}`
+                  })
+                : null,
+              jsxs('div', {
+                className: 'inline-flex items-center rounded border border-(--ui-stroke-secondary) p-0.5',
+                role: 'group',
+                'aria-label': 'Graph layout mode',
+                children: [
+                  jsx(Button, {
+                    size: 'xs',
+                    variant: activeMode === 'radial' ? 'secondary' : 'ghost',
+                    onClick: () => switchLayoutMode('radial'),
+                    children: 'Radial'
+                  }),
+                  jsx(Button, {
+                    size: 'xs',
+                    variant: activeMode === 'layered' ? 'secondary' : 'ghost',
+                    onClick: () => switchLayoutMode('layered'),
+                    children: 'Layered'
+                  })
+                ]
+              }),
               jsx(Button, {
                 size: 'xs',
                 variant: 'ghost',
@@ -763,58 +1313,149 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
         style: {
           display: 'block',
           width: '100%',
-          height: 'auto',
-          minHeight: '260px',
-          maxHeight: '460px',
+          height: layout.mode === 'radial' ? '520px' : 'auto',
+          minHeight: layout.mode === 'radial' ? '440px' : '280px',
+          maxHeight: layout.mode === 'radial' ? '580px' : '500px',
           cursor: dragRef.current ? 'grabbing' : 'grab'
         },
         onPointerDown,
         onPointerMove,
         onPointerUp,
-        onPointerLeave: onPointerUp,
+        onPointerLeave: () => {
+          onPointerUp()
+          setHoveredId(null)
+        },
         onDoubleClick,
         role: 'img',
         'aria-label': 'Proof dependency graph',
         children: [
-          jsx('defs', {
-            children: jsx('marker', {
-              id: 'pf-arrow',
-              viewBox: '0 0 10 10',
-              refX: '8',
-              refY: '5',
-              markerWidth: '6',
-              markerHeight: '6',
-              orient: 'auto-start-reverse',
-              children: jsx('path', {
-                d: 'M 0 1 L 10 5 L 0 9 z',
-                fill: 'var(--ui-text-tertiary)'
+          jsxs('defs', {
+            children: [
+              jsx('marker', {
+                id: 'pf-arrow',
+                viewBox: '0 0 10 10',
+                refX: '8',
+                refY: '5',
+                markerWidth: '5.5',
+                markerHeight: '5.5',
+                orient: 'auto-start-reverse',
+                children: jsx('path', {
+                  d: 'M 0 1 L 10 5 L 0 9 z',
+                  fill: 'var(--ui-text-tertiary)'
+                })
+              }),
+              jsx('marker', {
+                id: 'pf-arrow-accent',
+                viewBox: '0 0 10 10',
+                refX: '8',
+                refY: '5',
+                markerWidth: '6',
+                markerHeight: '6',
+                orient: 'auto-start-reverse',
+                children: jsx('path', {
+                  d: 'M 0 1 L 10 5 L 0 9 z',
+                  fill: 'var(--ui-accent)'
+                })
+              }),
+              jsx('clipPath', {
+                id: 'pf-card-clip-lg',
+                children: jsx('rect', { x: 24, y: 4, width: 166, height: 58, rx: 2 })
+              }),
+              jsx('clipPath', {
+                id: 'pf-card-clip-sm',
+                children: jsx('rect', { x: 20, y: 2, width: 122, height: 40, rx: 2 })
               })
-            })
+            ]
           }),
+          // Concentric depth guides in Radial mode.
+          layout.mode === 'radial' && layout.rings.length > 0
+            ? layout.rings.map(ring =>
+                jsxs(
+                  'g',
+                  {
+                    style: { pointerEvents: 'none' },
+                    children: [
+                      jsx('circle', {
+                        cx: layout.cx,
+                        cy: layout.cy,
+                        r: ring.radius,
+                        fill: 'none',
+                        stroke: 'var(--ui-stroke-secondary)',
+                        strokeOpacity: 0.28,
+                        strokeWidth: 1,
+                        strokeDasharray: '4 6'
+                      }),
+                      jsx('text', {
+                        x: layout.cx + 6,
+                        y: layout.cy - ring.radius - 4,
+                        fill: 'var(--ui-text-quaternary)',
+                        fontSize: Math.max(9, Math.min(12, layout.width * 0.011)),
+                        fontFamily: 'var(--font-mono, monospace)',
+                        children: `L${ring.depth} (${ring.count})`
+                      })
+                    ]
+                  },
+                  `ring-${ring.depth}`
+                )
+              )
+            : null,
+          // Edges layer: ambient bundled arcs at rest, sharp illuminated chains on hover/selection.
           layout.edges.map(edge => {
-            const midY = (edge.y1 + edge.y2) / 2
-            const d = `M ${edge.x1} ${edge.y1} C ${edge.x1} ${midY}, ${edge.x2} ${midY}, ${edge.x2} ${edge.y2}`
             const isProved = edge.childStatus === 'proved' || edge.childStatus === 'verified'
             const isWorking = edge.childStatus === 'working'
             const isBad = edge.childStatus === 'disproved' || edge.childStatus === 'blocked'
-            const animateFlow = campaignRunning && isWorking
+            const isDirect = focusInfo && (edge.parent === focusInfo.focusId || edge.child === focusInfo.focusId)
+            const isAncestorEdge = focusInfo && focusInfo.ancestors.has(edge.parent) && focusInfo.ancestors.has(edge.child)
+            const isDescEdge = focusInfo && focusInfo.descendants.has(edge.parent) && focusInfo.descendants.has(edge.child)
+            const isSearchEdge = searchMatches && (searchMatches.has(edge.parent) || searchMatches.has(edge.child))
+
+            let stroke = isProved
+              ? 'var(--ui-green)'
+              : isWorking
+                ? 'var(--ui-yellow)'
+                : isBad
+                  ? 'var(--ui-red)'
+                  : 'var(--ui-stroke-secondary)'
+            let strokeOpacity = baseEdgeOpacity
+            let strokeWidth = edgeCount > 120 ? 1.0 : 1.45
+            let markerEnd = showAmbientArrows ? 'url(#pf-arrow)' : undefined
+
+            if (focusInfo) {
+              if (isDirect) {
+                stroke = edge.child === focusInfo.focusId ? 'var(--ui-accent)' : stroke
+                strokeOpacity = 0.96
+                strokeWidth = 2.2
+                markerEnd = edge.child === focusInfo.focusId ? 'url(#pf-arrow-accent)' : 'url(#pf-arrow)'
+              } else if (isAncestorEdge) {
+                stroke = 'var(--ui-accent)'
+                strokeOpacity = 0.62
+                strokeWidth = 1.6
+              } else if (isDescEdge) {
+                strokeOpacity = 0.42
+                strokeWidth = 1.25
+              } else {
+                strokeOpacity = 0.03
+                strokeWidth = 0.8
+                markerEnd = undefined
+              }
+            } else if (searchMatches) {
+              strokeOpacity = isSearchEdge ? 0.55 : 0.04
+              strokeWidth = isSearchEdge ? 1.5 : 0.8
+            }
+
+            const animateFlow = campaignRunning && isWorking && !reduceMotion && (!focusInfo || isDirect || isDescEdge)
             return jsxs(
               'path',
               {
-                d,
+                d: edge.d,
                 fill: 'none',
-                stroke: isProved
-                  ? 'var(--ui-green)'
-                  : isWorking
-                    ? 'var(--ui-yellow)'
-                    : isBad
-                      ? 'var(--ui-red)'
-                      : 'var(--ui-stroke-secondary)',
-                strokeOpacity: isProved ? 0.85 : 0.72,
-                strokeWidth: isProved ? 1.75 : 1.5,
+                stroke,
+                strokeOpacity,
+                strokeWidth,
                 strokeDasharray: isProved ? undefined : '5 4',
-                markerEnd: 'url(#pf-arrow)',
-                children: animateFlow && !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+                markerEnd,
+                style: { pointerEvents: 'none' },
+                children: animateFlow
                   ? jsx('animate', {
                       attributeName: 'stroke-dashoffset',
                       from: '18',
@@ -827,24 +1468,167 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
               edge.key
             )
           }),
+          // Nodes layer: constellation hubs+dots for dense radial graphs, crisp clipped cards otherwise.
           layout.nodes.map(node => {
-            const { lemma, x, y, w, h } = node
-            if (lemma.isCluster) {
+            const { lemma, x, y, w, h, cx, cy, r } = node
+            const selected = lemma.id === selectedId
+            const isHovered = lemma.id === hoveredId
+            const isActiveTarget = lemmaMatchesActiveTargets(lemma, activeTargets)
+            const isBreathing = isActiveTarget || (campaignRunning && lemma.status === 'working' && !lemma.is_root)
+            const meta = statusMeta(lemma.status)
+            const accentColor = isActiveTarget ? 'var(--ui-yellow)' : statusColorVar(lemma.status)
+            const docHint = extractLeanDocComment(lemma.code)
+            const branchInfo = analysis.provedKidsByParent.get(lemma.id)
+            const isBranchCollapsed = collapsedParents.has(lemma.id)
+
+            let nodeOpacity = 1
+            if (focusInfo) {
+              if (focusInfo.direct.has(lemma.id)) nodeOpacity = 1
+              else if (focusInfo.allInChain.has(lemma.id)) nodeOpacity = 0.72
+              else nodeOpacity = 0.14
+            } else if (searchMatches) {
+              nodeOpacity = searchMatches.has(lemma.id) ? 1 : 0.14
+            }
+
+            const handleNodeClick = () => {
+              haptic('tap')
+              if (lemma.isCluster) toggleBranch(lemma.clusterParentId)
+              else onSelect(lemma.id)
+            }
+
+            // Compact constellation dot rendering for dense radial graphs (>26 visible nodes).
+            if (layout.mode === 'radial' && layout.compact) {
+              const isRootNode = Boolean(lemma.is_root || node.layer === 0)
+              const isSearchHit = Boolean(searchMatches && searchMatches.has(lemma.id))
+              const isDirectFocus = Boolean(focusInfo && focusInfo.direct.has(lemma.id))
+              const showLabel = isRootNode
+                || lemma.isCluster
+                || selected
+                || isHovered
+                || isDirectFocus
+                || isSearchHit
+                || isActiveTarget
+                || lemma.status === 'working'
+                || lemma.status === 'blocked'
+                || lemma.status === 'disproved'
+                || (node.layer === 1 && layout.rings[0]?.count <= 14 && !focusInfo)
+                || view.zoom >= 2.15
+              const rawTail = String(lemma.name || '').split('.').pop() || lemma.name
+              const shortLabel = rawTail.length > 22 ? `${rawTail.slice(0, 21)}…` : rawTail
+              const cosA = Math.cos(node.angle)
+              const labelSide = isRootNode ? 'middle' : (cosA >= -0.15 ? 'start' : 'end')
+              const labelDx = isRootNode ? 0 : (cosA >= -0.15 ? r + 6 : -(r + 6))
+              const labelDy = isRootNode ? -(r + 8) : 3.5
+
               return jsxs(
                 'g',
                 {
-                  transform: `translate(${x}, ${y})`,
-                  onClick: () => {
-                    haptic('tap')
-                    toggleBranch(lemma.clusterParentId)
-                  },
+                  transform: `translate(${cx.toFixed(1)}, ${cy.toFixed(1)})`,
+                  opacity: nodeOpacity,
+                  onMouseEnter: () => setHoveredId(lemma.id),
+                  onMouseLeave: () => setHoveredId(prev => (prev === lemma.id ? null : prev)),
+                  onClick: handleNodeClick,
                   style: { cursor: 'pointer' },
                   role: 'button',
                   tabIndex: 0,
                   onKeyDown: e => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault()
-                      toggleBranch(lemma.clusterParentId)
+                      handleNodeClick()
+                    }
+                  },
+                  children: [
+                    jsx('title', {
+                      children: `${lemma.name} (${meta.label}) · L${node.layer} · ${node.inDeg} parents · ${node.outDeg} deps\n${docHint || lemma.statement || ''}`
+                    }),
+                    // Invisible hit area so small leaves are effortless to hover/click.
+                    jsx('circle', { r: Math.max(11, r + 4), fill: 'transparent' }),
+                    isRootNode || selected || isHovered || isSearchHit
+                      ? jsx('circle', {
+                          r: r + 5,
+                          fill: 'none',
+                          stroke: selected || isHovered || isSearchHit ? 'var(--ui-accent)' : accentColor,
+                          strokeOpacity: 0.55,
+                          strokeWidth: 1.5
+                        })
+                      : null,
+                    isBreathing && !reduceMotion
+                      ? jsxs('circle', {
+                          r,
+                          fill: 'none',
+                          stroke: accentColor,
+                          strokeWidth: 1.6,
+                          children: [
+                            jsx('animate', { attributeName: 'r', from: String(r), to: String(r + 11), dur: '1.8s', repeatCount: 'indefinite' }),
+                            jsx('animate', { attributeName: 'opacity', from: '0.85', to: '0', dur: '1.8s', repeatCount: 'indefinite' })
+                          ]
+                        })
+                      : null,
+                    jsx('circle', {
+                      r,
+                      fill: isRootNode
+                        ? 'color-mix(in srgb, var(--ui-accent) 28%, var(--ui-bg-primary))'
+                        : lemma.isCluster
+                          ? 'color-mix(in srgb, var(--ui-green) 24%, var(--ui-bg-primary))'
+                          : accentColor,
+                      stroke: selected || isHovered
+                        ? 'var(--ui-accent)'
+                        : isRootNode
+                          ? accentColor
+                          : 'var(--ui-bg-primary)',
+                      strokeDasharray: lemma.isCluster ? '3 2' : undefined,
+                      strokeWidth: isRootNode ? 2.4 : (selected || isHovered ? 2.2 : 1.3)
+                    }),
+                    lemma.isCluster
+                      ? jsx('text', {
+                          y: 3.5,
+                          textAnchor: 'middle',
+                          fill: 'var(--ui-text-primary)',
+                          fontSize: 8.5,
+                          fontWeight: 700,
+                          children: `+${lemma.clusterCount}`
+                        })
+                      : null,
+                    showLabel
+                      ? jsx('text', {
+                          x: labelDx,
+                          y: labelDy,
+                          textAnchor: labelSide,
+                          fill: selected || isHovered || isRootNode ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
+                          fontSize: isRootNode ? 12 : (selected || isHovered ? 11 : 9.5),
+                          fontWeight: isRootNode || selected || isHovered ? 700 : 500,
+                          fontFamily: 'var(--font-mono, monospace)',
+                          paintOrder: 'stroke',
+                          stroke: 'var(--ui-bg-primary)',
+                          strokeWidth: 3.2,
+                          strokeLinejoin: 'round',
+                          style: { pointerEvents: 'none' },
+                          children: lemma.isCluster ? `▸ ${lemma.name}` : shortLabel
+                        })
+                      : null
+                  ]
+                },
+                lemma.id
+              )
+            }
+
+            // Cluster summary card (Layered or small Radial).
+            if (lemma.isCluster) {
+              return jsxs(
+                'g',
+                {
+                  transform: `translate(${x}, ${y})`,
+                  opacity: nodeOpacity,
+                  onMouseEnter: () => setHoveredId(lemma.id),
+                  onMouseLeave: () => setHoveredId(prev => (prev === lemma.id ? null : prev)),
+                  onClick: handleNodeClick,
+                  style: { cursor: 'pointer' },
+                  role: 'button',
+                  tabIndex: 0,
+                  onKeyDown: e => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      handleNodeClick()
                     }
                   },
                   children: [
@@ -858,53 +1642,53 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
                       strokeDasharray: '4 3',
                       strokeWidth: 1.5
                     }),
-                    jsx('circle', { cx: 16, cy: 23, r: 4, fill: 'var(--ui-green)' }),
+                    jsx('circle', { cx: 14, cy: h / 2 - 4, r: 4, fill: 'var(--ui-green)' }),
                     jsx('text', {
-                      x: 26,
-                      y: 27,
+                      x: 24,
+                      y: h / 2,
                       fill: 'var(--ui-text-primary)',
-                      fontSize: 11.5,
+                      fontSize: layout.mode === 'radial' ? 10.5 : 11.5,
                       fontWeight: 600,
                       children: `▸ ${lemma.name}`
                     }),
-                    jsx('text', {
-                      x: 16,
-                      y: 47,
-                      fill: 'var(--ui-text-secondary)',
-                      fontSize: 10,
-                      children: 'Click to expand proved branch'
-                    })
+                    h >= 54
+                      ? jsx('text', {
+                          x: 14,
+                          y: 47,
+                          fill: 'var(--ui-text-secondary)',
+                          fontSize: 10,
+                          children: 'Click to expand proved branch'
+                        })
+                      : null
                   ]
                 },
                 lemma.id
               )
             }
 
-            const selected = lemma.id === selectedId
-            const isActiveTarget = lemmaMatchesActiveTargets(lemma, activeTargets)
-            const isBreathing = isActiveTarget || (campaignRunning && lemma.status === 'working' && !lemma.is_root)
-            const meta = statusMeta(lemma.status)
-            const accentColor = isActiveTarget ? 'var(--ui-yellow)' : statusColorVar(lemma.status)
-            const nameLines = wrapLemmaName(lemma.name, 20)
-            const subLine = `${meta.label} · ${lemma.attempts_count} ${lemma.attempts_count === 1 ? 'try' : 'tries'}${lemma.is_root ? ' · root' : ''}`
-            const docHint = extractLeanDocComment(lemma.code)
-            const branchInfo = analysis.provedKidsByParent.get(lemma.id)
-            const isBranchCollapsed = collapsedParents.has(lemma.id)
+            // Card rendering (Layered mode OR small Radial <= 26 nodes) with strict CamelCase wrap + clipPath.
+            const isSmallCard = w < 170
+            const maxChars = isSmallCard ? 16 : 21
+            const nameLines = wrapLemmaName(lemma.name, maxChars)
+            const subLine = isSmallCard
+              ? `${meta.label}${lemma.is_root ? ' · root' : ''}`
+              : `${meta.label} · ${lemma.attempts_count} ${lemma.attempts_count === 1 ? 'try' : 'tries'}${lemma.is_root ? ' · root' : ''}`
+
             return jsxs(
               'g',
               {
                 transform: `translate(${x}, ${y})`,
-                onClick: () => {
-                  haptic('tap')
-                  onSelect(lemma.id)
-                },
+                opacity: nodeOpacity,
+                onMouseEnter: () => setHoveredId(lemma.id),
+                onMouseLeave: () => setHoveredId(prev => (prev === lemma.id ? null : prev)),
+                onClick: handleNodeClick,
                 style: { cursor: 'pointer' },
                 role: 'button',
                 tabIndex: 0,
                 onKeyDown: e => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    onSelect(lemma.id)
+                    handleNodeClick()
                   }
                 },
                 children: [
@@ -915,23 +1699,23 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
                     width: w,
                     height: h,
                     rx: 7,
-                    fill: nodeFillColor(lemma.status, selected, isActiveTarget),
-                    stroke: nodeStrokeVar(lemma.status, selected, isActiveTarget),
-                    strokeWidth: selected ? 2.25 : 1.35
+                    fill: nodeFillColor(lemma.status, selected || isHovered, isActiveTarget),
+                    stroke: nodeStrokeVar(lemma.status, selected || isHovered, isActiveTarget),
+                    strokeWidth: selected || isHovered ? 2.25 : 1.35
                   }),
                   jsx('rect', {
                     x: 1,
                     y: 1,
-                    width: 5,
+                    width: 4.5,
                     height: h - 2,
                     rx: 2,
                     fill: accentColor
                   }),
-                  isBreathing && !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+                  isBreathing && !reduceMotion
                     ? jsxs('circle', {
-                        cx: 16,
-                        cy: 20,
-                        r: 4,
+                        cx: isSmallCard ? 13 : 16,
+                        cy: isSmallCard ? 16 : 20,
+                        r: 3.8,
                         fill: 'none',
                         stroke: accentColor,
                         strokeWidth: 1.5,
@@ -942,39 +1726,44 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
                       })
                     : null,
                   jsx('circle', {
-                    cx: 16,
-                    cy: 20,
-                    r: 3.8,
+                    cx: isSmallCard ? 13 : 16,
+                    cy: isSmallCard ? 16 : 20,
+                    r: 3.5,
                     fill: accentColor
                   }),
-                  jsx('text', {
-                    x: 26,
-                    y: nameLines.length > 1 ? 19 : 24,
-                    fill: 'var(--ui-text-primary)',
-                    fontSize: 11,
-                    fontWeight: 600,
-                    fontFamily: 'var(--font-mono, monospace)',
-                    children: nameLines[0]
-                  }),
-                  nameLines.length > 1
-                    ? jsx('text', {
-                        x: 26,
-                        y: 32,
+                  jsxs('g', {
+                    clipPath: isSmallCard ? 'url(#pf-card-clip-sm)' : 'url(#pf-card-clip-lg)',
+                    children: [
+                      jsx('text', {
+                        x: isSmallCard ? 22 : 26,
+                        y: isSmallCard ? (nameLines.length > 1 ? 15 : 20) : (nameLines.length > 1 ? 19 : 24),
                         fill: 'var(--ui-text-primary)',
-                        fontSize: 10.5,
-                        fontWeight: 500,
+                        fontSize: isSmallCard ? 10 : 11,
+                        fontWeight: 600,
                         fontFamily: 'var(--font-mono, monospace)',
-                        children: nameLines[1]
+                        children: nameLines[0]
+                      }),
+                      nameLines.length > 1
+                        ? jsx('text', {
+                            x: isSmallCard ? 22 : 26,
+                            y: isSmallCard ? 26 : 32,
+                            fill: 'var(--ui-text-primary)',
+                            fontSize: isSmallCard ? 9.5 : 10.5,
+                            fontWeight: 500,
+                            fontFamily: 'var(--font-mono, monospace)',
+                            children: nameLines[1]
+                          })
+                        : null,
+                      jsx('text', {
+                        x: isSmallCard ? 22 : 26,
+                        y: isSmallCard ? 38 : (nameLines.length > 1 ? 49 : 46),
+                        fill: 'var(--ui-text-secondary)',
+                        fontSize: isSmallCard ? 9 : 10,
+                        children: isActiveTarget ? `Active · ${subLine}` : subLine
                       })
-                    : null,
-                  jsx('text', {
-                    x: 16,
-                    y: nameLines.length > 1 ? 49 : 46,
-                    fill: 'var(--ui-text-secondary)',
-                    fontSize: 10,
-                    children: isActiveTarget ? `Active now · ${subLine}` : subLine
+                    ]
                   }),
-                  branchInfo
+                  branchInfo && !isSmallCard
                     ? jsxs('g', {
                         transform: `translate(${w - 46}, ${h - 20})`,
                         onClick: e => {
@@ -1015,7 +1804,42 @@ function ProofDagView({ lemmas, deps, selectedId, onSelect, activeTargets = [], 
             )
           })
         ]
-      })
+      }),
+      // Floating bottom-left focus HUD so full names & dependency counts stay legible at any zoom.
+      focusedNode
+        ? jsxs('div', {
+            className: 'pointer-events-none absolute bottom-3 left-3 max-w-[360px] rounded-md border border-(--ui-stroke-primary) bg-(--ui-bg-primary)/95 px-2.5 py-1.5 text-[0.72rem] shadow-sm',
+            children: [
+              jsxs('div', {
+                className: 'flex items-center gap-1.5 font-mono font-semibold text-(--ui-text-primary)',
+                children: [
+                  jsx(ColorDot, {
+                    tone: focusedNode.lemma.status === 'proved' || focusedNode.lemma.status === 'verified'
+                      ? 'good'
+                      : focusedNode.lemma.status === 'working'
+                        ? 'warn'
+                        : focusedNode.lemma.status === 'disproved' || focusedNode.lemma.status === 'blocked'
+                          ? 'bad'
+                          : 'muted'
+                  }),
+                  jsx('span', { className: 'truncate', children: focusedNode.lemma.name })
+                ]
+              }),
+              jsxs('div', {
+                className: 'mt-0.5 flex flex-wrap items-center gap-2 text-[0.68rem] tabular-nums text-(--ui-text-tertiary)',
+                children: [
+                  jsx('span', { children: statusMeta(focusedNode.lemma.status).label }),
+                  jsx('span', { children: `L${focusedNode.layer}` }),
+                  jsx('span', { children: `${focusedNode.inDeg} parent${focusedNode.inDeg === 1 ? '' : 's'}` }),
+                  jsx('span', { children: `${focusedNode.outDeg} dep${focusedNode.outDeg === 1 ? '' : 's'}` }),
+                  focusedNode.lemma.module_path
+                    ? jsx('span', { className: 'truncate font-mono', children: focusedNode.lemma.module_path })
+                    : null
+                ]
+              })
+            ]
+          })
+        : null
     ]
   })
 }
@@ -3686,7 +4510,9 @@ function ProofsPage({ rest, launchChat, storage }) {
 
   return jsxs('div', {
     ref: pageRef,
-    className: 'flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 text-(--ui-text-primary)',
+    className: 'flex h-full min-h-0 flex-col gap-3 overflow-y-auto px-4 pb-4 text-(--ui-text-primary)',
+    // Clear the 34px frameless desktop titlebar & right-side window-controls overlay on Windows/Linux/macOS.
+    style: { paddingTop: 'calc(max(var(--titlebar-height, 0px), 34px) + 10px)' },
     children: [
       jsxs('div', {
         className: 'flex flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) pb-3',
