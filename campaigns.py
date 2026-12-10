@@ -946,6 +946,42 @@ def _check_auto_pause_guards(
     return None
 
 
+COMPARATOR_MAX_ERROR_RETRIES = 2
+
+
+def comparator_retry_stop_reason(project: dict[str, Any]) -> Optional[str]:
+    """Return a pause reason when re-running ``lake comparator`` on the same solution cannot help.
+
+    ``reconcile_campaign`` auto-starts the comparator whenever every lemma is closed and no run is
+    in flight. Without this check, a finished ``rejected`` run is immediately restarted on the
+    unchanged solution on the next reconcile (every UI poll / Kanban hook), forever, and each run
+    can take hours. Only verifications started after the most recent lemma change count, so
+    proving or re-submitting any lemma re-arms the automatic comparator.
+    """
+    lemmas = project.get("lemmas") or []
+    last_change = max((float(lem.get("updated_at") or 0.0) for lem in lemmas), default=0.0)
+    current = [
+        v
+        for v in (project.get("verifications") or [])
+        if float(v.get("started_at") or 0.0) >= last_change and v.get("status") != "running"
+    ]
+    rejected = [v for v in current if v.get("status") == "rejected"]
+    if rejected:
+        vid = max(int(v.get("id") or 0) for v in rejected)
+        return (
+            f"Auto-paused: lake comparator rejected the current solution (verification #{vid}). "
+            "Re-verifying the unchanged solution cannot pass; fix the reported problem, re-submit the "
+            "affected lemma, then continue the campaign."
+        )
+    errors = [v for v in current if v.get("status") == "error"]
+    if len(errors) >= COMPARATOR_MAX_ERROR_RETRIES:
+        return (
+            f"Auto-paused: lake comparator errored {len(errors)} times on the current solution "
+            "(timeout or crash). Check the comparator log, then run proof_verify manually."
+        )
+    return None
+
+
 def _state_db_path() -> Optional[Path]:
     """Locate the active Hermes profile's state.db (read-only telemetry source)."""
     env_home = (os.environ.get("HERMES_HOME") or "").strip()
@@ -1580,10 +1616,18 @@ def reconcile_campaign(
                 if all_closed:
                     running_v = store.get_running_verification(project_id, db_path=db_path)
                     if not running_v:
-                        try:
-                            lean_project.start_comparator(project_id=project_id, mode="plain", wait_seconds=0, db_path=db_path)
-                        except Exception as exc:
-                            logger.warning("Auto-comparator start failed for %s: %s", project_id, exc)
+                        stop_reason = comparator_retry_stop_reason(proj)
+                        if stop_reason:
+                            store.update_campaign(camp["id"], status="paused", last_error=stop_reason, db_path=db_path)
+                            emit_event(
+                                "campaign.paused",
+                                {"project_id": project_id, "campaign_id": camp["id"], "reason": stop_reason},
+                            )
+                        else:
+                            try:
+                                lean_project.start_comparator(project_id=project_id, mode="plain", wait_seconds=0, db_path=db_path)
+                            except Exception as exc:
+                                logger.warning("Auto-comparator start failed for %s: %s", project_id, exc)
                 elif auto_advance and latest and latest["status"] in ("completed", "blocked"):
                     if camp["current_round"] >= camp["max_rounds"]:
                         store.update_campaign(camp["id"], status="exhausted", finished=True, db_path=db_path)

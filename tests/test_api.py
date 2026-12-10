@@ -1897,3 +1897,86 @@ def test_portable_config_and_paper_settings(pf_db, tmp_path: Path, monkeypatch):
 
 
 
+
+
+
+def test_reconcile_does_not_rerun_comparator_on_unchanged_rejected_solution(pf_db, monkeypatch):
+    import sqlite3 as _sqlite3
+    import time as _time
+
+    api = _load_api_module()
+    store = api._mod("store")
+    store.reset_schema_cache()
+    camp_mod = api._mod("campaigns")
+
+    store.create_project(
+        project_id="cmp-loop",
+        title="Comparator Loop",
+        description="All lemmas closed but comparator rejects.",
+        workspace_path="/tmp/cmp-loop",
+        runner_mode="local",
+        wsl_distro="Ubuntu",
+        challenge_sha256="c" * 64,
+        theorem_names=["Demo.main"],
+        root_lemmas=[{"name": "Demo.main", "statement": "theorem main : True"}],
+        db_path=pf_db,
+    )
+    camp = store.create_campaign(project_id="cmp-loop", db_path=pf_db)
+
+    def _touch_lemmas(ts):
+        con = _sqlite3.connect(pf_db)
+        con.execute("UPDATE lemmas SET status = 'proved', updated_at = ? WHERE project_id = 'cmp-loop'", (ts,))
+        con.commit()
+        con.close()
+
+    _touch_lemmas(_time.time() - 100)
+
+    starts: list[str] = []
+
+    def _fake_start(*, project_id, mode="plain", wait_seconds=0, db_path=None, runner=None):
+        starts.append(project_id)
+        return store.create_verification(
+            project_id=project_id, mode=mode, challenge_sha256="c" * 64,
+            solution_sha256="s" * 64, log_path="/tmp/cmp.log", db_path=db_path,
+        )
+
+    monkeypatch.setattr(camp_mod.lean_project, "start_comparator", _fake_start)
+    monkeypatch.setattr(camp_mod.lean_project, "reconcile_running_verification", lambda *a, **k: None)
+    monkeypatch.setattr(camp_mod, "_inspect_kanban_task", lambda *a, **k: None)
+
+    def _finish_latest(status):
+        v = store.get_running_verification("cmp-loop", db_path=pf_db)
+        store.finish_verification(
+            verification_id=v["id"], status=status, exit_code=1, kernels=[], output_tail="", db_path=pf_db
+        )
+
+    # All lemmas closed, no verification yet: comparator auto-starts once.
+    camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    assert len(starts) == 1
+
+    # Comparator rejects the unchanged solution: no relaunch, campaign pauses with a clear reason.
+    _finish_latest("rejected")
+    for _ in range(3):
+        camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    assert len(starts) == 1
+    paused = store.get_latest_campaign("cmp-loop", db_path=pf_db)
+    assert paused["status"] == "paused"
+    assert "comparator rejected" in paused["last_error"]
+
+    # A lemma changes after the rejection and the campaign is resumed: comparator is re-armed.
+    store.update_campaign(camp["id"], status="running", db_path=pf_db)
+    _touch_lemmas(_time.time())
+    camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    assert len(starts) == 2
+
+    # Transient errors are retried, but capped.
+    _finish_latest("error")
+    camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    assert len(starts) == 3
+    _finish_latest("error")
+    camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    camp_mod.reconcile_campaign("cmp-loop", db_path=pf_db)
+    assert len(starts) == 3
+    capped = store.get_latest_campaign("cmp-loop", db_path=pf_db)
+    assert capped["status"] == "paused"
+    assert "errored 2 times" in capped["last_error"]
