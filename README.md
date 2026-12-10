@@ -1,10 +1,13 @@
 # Hermes Proof Finder
 
-<img width="1067" height="442" alt="Screenshot 2026-12-09 112715" src="https://github.com/user-attachments/assets/6b15bd51-4936-4649-bf36-b8157e59dfab" />
+![Hermes Proof Finder radial proof DAG](docs/screenshot.png)
 
 `proof-finder` is a Hermes Agent plugin for autonomous Lean 4 theorem proving, counterexample
 disproof, machine verification, and adversarial paper authoring. It pairs a persistent warm Lean
 LSP and a SQLite proof ledger with multi-round Kanban campaigns and a live Desktop UI.
+
+See [NousResearch/math-and-science](https://github.com/NousResearch/math-and-science) for formal
+Lean 4 proofs, six-kernel verification receipts, and companion papers produced with `proof-finder`.
 
 ## Supported platforms
 

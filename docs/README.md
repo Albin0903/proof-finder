@@ -1,6 +1,6 @@
 # Proof Finder documentation
 
-Reference guides for installing, configuring, and running `hermes-proof-finder`.
+Reference guides for installing, configuring, and running `proof-finder`.
 
 | Page | Purpose |
 | --- | --- |
