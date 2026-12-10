@@ -1,4 +1,6 @@
-# hermes-proof-finder
+# Hermes Proof Finder
+
+<img width="1067" height="442" alt="Screenshot 2026-12-09 112715" src="https://github.com/user-attachments/assets/6b15bd51-4936-4649-bf36-b8157e59dfab" />
 
 `proof-finder` is a Hermes Agent plugin for autonomous Lean 4 theorem proving, counterexample
 disproof, machine verification, and adversarial paper authoring. It pairs a persistent warm Lean
