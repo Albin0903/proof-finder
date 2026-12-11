@@ -167,7 +167,13 @@ def _resolve_cross_models(
     }
 
 
-def _collect_project_brief(project_id: str, runner: LeanRunner, *, db_path: Optional[Path] = None) -> dict[str, Any]:
+def _collect_project_brief(
+    project_id: str,
+    runner: LeanRunner,
+    *,
+    companion_project_ids: Optional[list[str]] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
     detail = store.get_project_detail(project_id, attempts_limit=10, db_path=db_path)
     ws = detail["workspace_path"].rstrip("/")
     paper_dir = f"{ws}/paper"
@@ -191,6 +197,40 @@ def _collect_project_brief(project_id: str, runner: LeanRunner, *, db_path: Opti
     except Exception:
         pass
 
+    companions: list[dict[str, Any]] = []
+    seen: set[str] = {project_id}
+    for raw_cid in companion_project_ids or []:
+        cid = str(raw_cid or "").strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        c_detail = store.get_project_detail(cid, attempts_limit=0, db_path=db_path)
+        c_ws = c_detail["workspace_path"].rstrip("/")
+        c_verifs = c_detail.get("verifications") or []
+        c_accepted = [v for v in c_verifs if v.get("status") == "accepted"]
+        c_best_v = next(
+            (v for v in c_accepted if v.get("mode") == "paranoid"),
+            c_accepted[0] if c_accepted else (c_verifs[0] if c_verifs else None),
+        )
+        c_challenge = ""
+        try:
+            if runner.path_exists(f"{c_ws}/Challenge.lean"):
+                c_challenge = runner.read_text(f"{c_ws}/Challenge.lean")
+        except Exception:
+            pass
+        companions.append(
+            {
+                "project_id": cid,
+                "title": c_detail.get("title") or cid,
+                "workspace": c_ws,
+                "status": c_detail.get("status") or "",
+                "challenge_sha256": c_detail.get("challenge_sha256") or "",
+                "theorem_names": c_detail.get("theorem_names") or [],
+                "verification": c_best_v,
+                "challenge_code": c_challenge,
+            }
+        )
+
     return {
         "project": detail,
         "workspace": ws,
@@ -200,7 +240,44 @@ def _collect_project_brief(project_id: str, runner: LeanRunner, *, db_path: Opti
         "manuscript": approved_ms,
         "challenge_code": challenge_code,
         "main_code": main_code,
+        "companions": companions,
     }
+
+
+def _format_companion_workspaces_section(companions: list[dict[str, Any]], *, for_referee: bool = False) -> list[str]:
+    if not companions:
+        return []
+    lines = [
+        "",
+        "## Companion Verified Workspaces (Multi-Workspace Paper)",
+        (
+            "This paper spans multiple verified Lean 4 workspaces. Audit EVERY companion workspace's "
+            "`Challenge.lean`, verification receipt, and stated theorems against `paper.tex`:"
+            if for_referee
+            else "This paper spans multiple verified Lean 4 workspaces. Include accurate theorem statements, "
+            "verification boundaries, and SHA-256 receipts for EVERY workspace below:"
+        ),
+    ]
+    for comp in companions:
+        v = comp.get("verification") or {}
+        v_str = (
+            f"mode=`{v.get('mode', '')}`, status=`{v.get('status', '')}`, kernels=`{v.get('kernels', [])}`"
+            if v
+            else "no recorded verification"
+        )
+        lines.extend(
+            [
+                f"### `{comp['project_id']}` — {comp['title']}",
+                f"- Workspace: `{comp['workspace']}` (status: `{comp['status']}`)",
+                f"- Challenge SHA-256: `{comp['challenge_sha256']}`",
+                f"- Target theorems: `{comp['theorem_names']}`",
+                f"- Verification: {v_str}",
+            ]
+        )
+        code = (comp.get("challenge_code") or "").strip()
+        if code:
+            lines.extend(["```lean", code[:3000], "```"])
+    return lines
 
 
 def _wsl_hint_block(ws: str, paper_dir: str, runner: LeanRunner) -> str:
@@ -316,6 +393,7 @@ def _build_author_prompt(
             brief["main_code"][:4000],
             "```",
         ])
+    lines.extend(_format_companion_workspaces_section(brief.get("companions") or [], for_referee=False))
     if notes.strip():
         lines.extend(["", "## User Notes / Scope Guidance", notes.strip()])
     if is_revision and referee_report.strip():
@@ -390,6 +468,9 @@ def _build_referee_prompt(
         f"- Challenge SHA-256: `{verif.get('challenge_sha256') or proj.get('challenge_sha256', '')}`",
         f"- Solution SHA-256: `{verif.get('solution_sha256', '')}`",
         f"- Accepted verification: mode=`{verif.get('mode', '')}`, status=`{verif.get('status', '')}`, kernels=`{verif.get('kernels', [])}`",
+    ])
+    lines.extend(_format_companion_workspaces_section(brief.get("companions") or [], for_referee=True))
+    lines.extend([
         "",
         "## Required Output Files (MUST WRITE BOTH)",
         f"1. `{paper_dir}/REFEREE_REPORT.md` — structured report with sections: **What holds up**, **Blocking issues (must fix)**, **Minor polish**, and **Verdict (`APPROVED` or `REVISE`)**.",
@@ -513,6 +594,7 @@ def start_paper_run(
     referee_provider: str = "",
     referee_effort: str = "",
     notes: str = "",
+    companion_project_ids: Optional[list[str]] = None,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -522,7 +604,13 @@ def start_paper_run(
         return existing
 
     r = runner or LeanRunner(load_runner_config())
-    brief = _collect_project_brief(project_id, r, db_path=db_path)
+    brief = _collect_project_brief(
+        project_id,
+        r,
+        companion_project_ids=companion_project_ids,
+        db_path=db_path,
+    )
+    resolved_companions = [c["project_id"] for c in (brief.get("companions") or [])]
     paper_dir = brief["paper_dir"]
 
     models = _resolve_cross_models(
@@ -570,6 +658,7 @@ def start_paper_run(
         assignee=assignee,
         paper_dir=paper_dir,
         notes=notes,
+        companion_project_ids=resolved_companions,
         db_path=db_path,
     )
 
@@ -637,7 +726,12 @@ def continue_paper_run(
         return run
 
     r = runner or LeanRunner(load_runner_config())
-    brief = _collect_project_brief(project_id, r, db_path=db_path)
+    brief = _collect_project_brief(
+        project_id,
+        r,
+        companion_project_ids=run.get("companion_project_ids") or None,
+        db_path=db_path,
+    )
     paper_dir = run.get("paper_dir") or brief["paper_dir"]
     merged_notes = notes.strip() or (run.get("notes") or "")
 
@@ -828,7 +922,12 @@ def _reconcile_paper_run_locked(
         return run
 
     r = runner or LeanRunner(load_runner_config())
-    brief = _collect_project_brief(project_id, r, db_path=db_path)
+    brief = _collect_project_brief(
+        project_id,
+        r,
+        companion_project_ids=run.get("companion_project_ids") or None,
+        db_path=db_path,
+    )
     paper_dir = run.get("paper_dir") or brief["paper_dir"]
 
     if status in ("authoring", "revising"):

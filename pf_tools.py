@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
 from typing import Any
 
 from .events import emit_event
@@ -37,6 +39,24 @@ def _err(message: str, **extra: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+_SAFE_SCRATCH_ID_RE = re.compile(r"[^A-Za-z0-9_]+")
+
+
+def _default_scratch_rel_path(args: dict[str, Any], kwargs: dict[str, Any] | None = None) -> str:
+    """Return an isolated per-worker scratch path under src/ so concurrent LSP callers never clobber each other."""
+    kw = kwargs or {}
+    raw_id = (
+        str(args.get("worker_id") or "").strip()
+        or str(kw.get("session_id") or "").strip()
+        or str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+        or f"p{os.getpid()}_t{threading.get_ident()}"
+    )
+    sanitized = _SAFE_SCRATCH_ID_RE.sub("_", raw_id).strip("_")[:32]
+    if not sanitized:
+        sanitized = f"p{os.getpid()}_t{threading.get_ident()}"
+    return f"src/Scratch_{sanitized}.lean"
+
+
 def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         slug = store.validate_slug(str(args["slug"]))
@@ -59,7 +79,8 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
             if not template:
                 return _err("Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib.")
             sess = get_lsp_pool().get(template, runner=runner)
-            chk = sess.check_code("src/Scratch.lean", challenge_code, timeout=float(runner.config.default_timeout_seconds))
+            scratch_path = _default_scratch_rel_path(args, kwargs)
+            chk = sess.check_code(scratch_path, challenge_code, timeout=float(runner.config.default_timeout_seconds))
             if not chk["compiles"]:
                 return _ok(
                     {
@@ -112,6 +133,7 @@ def _handle_create_project(args: dict[str, Any], **kwargs: Any) -> str:
             challenge_code=str(args["challenge_code"]),
             theorem_names=args.get("theorem_names"),
             initial_solution=args.get("initial_solution"),
+            verify_challenge=bool(args.get("verify_challenge", True)),
         )
         return _ok({"created": True, "project": detail})
     except Exception as exc:
@@ -123,11 +145,12 @@ def _resolve_workspace_and_path(
     *,
     runner: LeanRunner,
     allow_scratch: bool = True,
+    kwargs: dict[str, Any] | None = None,
 ) -> tuple[str, str, bool]:
     """Return ``(workspace_path, rel_path, is_scratch)``.
 
-    When ``project_id`` is omitted and ``allow_scratch`` is True, targets the plugin's standalone
-    Mathlib base workspace (``src/Scratch.lean``) so Phase 0 drafting never needs ``terminal``.
+    When ``project_id`` is omitted and ``allow_scratch`` is True, targets an isolated per-worker
+    scratch file under the standalone Mathlib base workspace so concurrent callers never contend.
     """
     pid = str(args.get("project_id") or "").strip()
     if pid:
@@ -144,7 +167,10 @@ def _resolve_workspace_and_path(
         raise RuntimeError(
             "Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib (or configure mathlib_template_dir)."
         )
-    rel_path = _validate_src_rel_path(str(args.get("rel_path") or "src/Scratch.lean"))
+    explicit_rel = str(args.get("rel_path") or "").strip()
+    if not explicit_rel or explicit_rel == "src/Scratch.lean":
+        explicit_rel = _default_scratch_rel_path(args, kwargs)
+    rel_path = _validate_src_rel_path(explicit_rel)
     return template.rstrip("/"), rel_path, True
 
 
@@ -337,7 +363,7 @@ def _has_stale_import_diag(result: dict[str, Any]) -> bool:
 def _handle_lean_check(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         runner = LeanRunner(load_runner_config())
-        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True)
+        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
         code = args.get("code")
         if code is None:
             if is_scratch:
@@ -391,7 +417,7 @@ def _handle_math_python(args: dict[str, Any], **kwargs: Any) -> str:
 def _handle_lean_goal(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         runner = LeanRunner(load_runner_config())
-        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True)
+        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
         line = int(args["line"])
         col = int(args.get("col", 1))
         code = args.get("code")
@@ -693,6 +719,10 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "initial_solution": {
                         "type": "string",
                         "description": "Optional initial src/Main.lean text (defaults to Challenge.lean).",
+                    },
+                    "verify_challenge": {
+                        "type": "boolean",
+                        "description": "Compile Challenge.lean via lake build before freezing SHA-256 and creating the project (default true).",
                     },
                 },
                 "required": ["project_id", "challenge_code"],
