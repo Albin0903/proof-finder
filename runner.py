@@ -559,6 +559,11 @@ if [ -z "$py" ]; then
   echo "python3 not found in runner environment" >&2
   exit 127
 fi
+# Isolate the sandbox from the host interpreter's import environment. An
+# inherited PYTHONPATH would put a foreign site-packages ahead of the venv's
+# own packages, breaking compiled extensions (wrong ABI) and making pip treat
+# host packages as already installed.
+unset PYTHONPATH PYTHONHOME
 if command -v bwrap >/dev/null 2>&1; then
   printf '__PF_SANDBOX=bwrap\n' >&2
   exec bwrap \
