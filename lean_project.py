@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -191,13 +192,16 @@ def init_project(
     theorem_names: Optional[list[str]] = None,
     description: str = "",
     initial_solution: Optional[str] = None,
+    verify_challenge: bool = True,
     runner: Optional[LeanRunner] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Create a Lean 4 + Mathlib workspace, lock Challenge.lean's SHA-256, and register in SQLite."""
+    """Create a Lean 4 + Mathlib workspace, compile-check Challenge.lean, lock SHA-256, and register in SQLite."""
     pid = store.validate_slug(project_id)
     if not (challenge_code or "").strip():
         raise ValueError("challenge_code must be non-empty Lean code.")
+    if store.get_project(pid, db_path=db_path):
+        raise ValueError(f"Project {pid!r} already exists.")
     root_lemmas = parse_theorems_from_challenge(challenge_code, theorem_names)
     resolved_names = [item["name"] for item in root_lemmas]
 
@@ -275,6 +279,25 @@ done
     r.write_text(f"{workspace}/src/Lemmas/Init.lean", "-- Shared helper lemmas live under src/Lemmas/.\n")
     r.write_text(f"{workspace}/src/Main.lean", solution_code.rstrip() + "\n")
     r.write_text(f"{workspace}/comparator.json", comparator_cfg)
+
+    if verify_challenge:
+        with _workspace_build_lock(workspace):
+            rc_chk, out_chk, err_chk = _run_locked_lake_build(
+                r,
+                workspace,
+                ["Challenge"],
+                timeout=max(r.config.default_timeout_seconds, 180),
+            )
+        if rc_chk != 0:
+            # Remove the broken unfrozen scaffold so the failed slug stays free to retry.
+            try:
+                r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
+            except Exception:
+                pass
+            diag = (out_chk + "\n" + err_chk).strip()[-2500:]
+            raise ValueError(
+                f"Challenge.lean failed to compile (refusing to freeze a broken challenge):\n{diag}"
+            )
 
     challenge_sha = r.file_sha256(f"{workspace}/Challenge.lean")
     for item in root_lemmas:
@@ -759,6 +782,51 @@ def submit_disproof(
             "elapsed_ms": elapsed_ms,
         }
 
+    # Record a uniform verification receipt + log in the verifications ledger so disproofs carry
+    # the same cryptographic audit trail (Challenge.lean SHA-256, Disproof SHA-256, axioms, log)
+    # as verified proofs.
+    try:
+        disproof_sha = r.file_sha256(full_path)
+    except Exception:
+        disproof_sha = hashlib.sha256((code.rstrip() + "\n").encode("utf-8")).hexdigest()
+    safe_ident_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", disproof_ident)
+    log_path = f"{ws}/logs/disproof-{safe_ident_slug}.log"
+    receipt_text = (
+        f"mode: disproof\n"
+        f"project_id: {project_id}\n"
+        f"target_theorem: {target_ident}\n"
+        f"disproof_theorem: {disproof_ident}\n"
+        f"module_path: {rel_path}\n"
+        f"challenge_sha256: {integrity['expected_sha256']}\n"
+        f"disproof_sha256: {disproof_sha}\n"
+        f"axioms: {json.dumps(axioms)}\n"
+        f"bridge_exit_code: 0\n"
+        f"--- bridge output ---\n"
+        f"{combined_ax}\n"
+    )
+    try:
+        r.run_bash('mkdir -p "$1/logs"', args=[ws], timeout=15)
+        r.write_text(log_path, receipt_text)
+    except Exception:
+        pass
+
+    verif = store.create_verification(
+        project_id=project_id,
+        mode="disproof",
+        challenge_sha256=integrity["expected_sha256"],
+        solution_sha256=disproof_sha,
+        log_path=log_path,
+        db_path=db_path,
+    )
+    verif = store.finish_verification(
+        verification_id=verif["id"],
+        status="accepted",
+        exit_code=0,
+        kernels=["lean-default (contradiction bridge)"],
+        output_tail=receipt_text[-4000:],
+        db_path=db_path,
+    )
+
     get_lsp_pool().reset_workspace(ws)
     detail = store.mark_project_disproved(
         project_id=project_id,
@@ -778,12 +846,14 @@ def submit_disproof(
             "disproof_theorem": disproof_ident,
             "target_theorem": target_ident,
             "axioms": axioms,
+            "verification_id": verif["id"],
         },
     )
     return {
         "accepted": True,
         "stage": "disproved",
         "project": detail,
+        "verification": verif,
         "module": module_name,
         "disproof_theorem": disproof_ident,
         "target_theorem": target_ident,

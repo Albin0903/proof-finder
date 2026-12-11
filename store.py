@@ -26,7 +26,7 @@ VALID_LEMMA_STATUSES = frozenset({"open", "working", "proved", "disproved", "ver
 VALID_ATTEMPT_OUTCOMES = frozenset(
     {"failed", "stalled", "partial", "proved", "disproved", "strategy_refuted", "error"}
 )
-VALID_VERIFICATION_MODES = frozenset({"plain", "paranoid"})
+VALID_VERIFICATION_MODES = frozenset({"plain", "paranoid", "disproof"})
 VALID_VERIFICATION_STATUSES = frozenset({"running", "accepted", "rejected", "error"})
 VALID_DRAFT_STATUSES = frozenset({"proposed", "locked", "dismissed"})
 VALID_CAMPAIGN_STATUSES = frozenset({"running", "paused", "exhausted", "verified", "disproved", "error"})
@@ -205,6 +205,7 @@ CREATE TABLE IF NOT EXISTS paper_runs (
     kanban_task_id TEXT NOT NULL DEFAULT '',
     paper_dir TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
+    companion_project_ids_json TEXT NOT NULL DEFAULT '[]',
     verdict TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
@@ -290,6 +291,9 @@ def _open_connection(db_path: Optional[Path] = None) -> tuple[sqlite3.Connection
                 conn.execute("ALTER TABLE campaign_rounds ADD COLUMN frontier_before TEXT NOT NULL DEFAULT ''")
             if "frontier_after" not in rnd_cols:
                 conn.execute("ALTER TABLE campaign_rounds ADD COLUMN frontier_after TEXT NOT NULL DEFAULT ''")
+            pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_runs)").fetchall()}
+            if "companion_project_ids_json" not in pr_cols:
+                conn.execute("ALTER TABLE paper_runs ADD COLUMN companion_project_ids_json TEXT NOT NULL DEFAULT '[]'")
             conn.commit()
             _INITIALIZED_PATHS.add(key)
     return conn, key
@@ -872,7 +876,7 @@ def finish_verification(
             """,
             (status, exit_code, json.dumps(kernels), output_tail, now, verification_id),
         )
-        if status == "accepted" and exit_code == 0:
+        if status == "accepted" and exit_code == 0 and existing["mode"] != "disproof":
             pid = existing["project_id"]
             conn.execute(
                 "UPDATE projects SET status = 'verified', updated_at = ? WHERE id = ?",
@@ -1680,6 +1684,9 @@ def _row_to_paper_run(row: sqlite3.Row) -> dict[str, Any]:
         "kanban_task_id": row["kanban_task_id"] or "",
         "paper_dir": row["paper_dir"] or "",
         "notes": row["notes"] or "",
+        "companion_project_ids": _parse_json_list(
+            row["companion_project_ids_json"] if "companion_project_ids_json" in row.keys() else "[]"
+        ),
         "verdict": row["verdict"] or "",
         "summary": row["summary"] or "",
         "last_error": row["last_error"] or "",
@@ -1705,10 +1712,14 @@ def create_paper_run(
     kanban_task_id: str = "",
     paper_dir: str = "",
     notes: str = "",
+    companion_project_ids: Optional[list[str]] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     if status not in VALID_PAPER_STATUSES:
         raise ValueError(f"Invalid paper run status: {status!r}")
+    companions = [str(c).strip() for c in (companion_project_ids or []) if str(c).strip() and str(c).strip() != project_id]
+    # Preserve order while deduplicating
+    companions = list(dict.fromkeys(companions))
     now = time.time()
     with connect(db_path) as conn:
         cur = conn.execute(
@@ -1718,8 +1729,9 @@ def create_paper_run(
                 author_model, author_provider, author_effort,
                 referee_model, referee_provider, referee_effort,
                 board, assignee, kanban_task_id, paper_dir, notes,
+                companion_project_ids_json,
                 verdict, summary, last_error, created_at, updated_at
-            ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
+            ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
             """,
             (
                 project_id,
@@ -1736,6 +1748,7 @@ def create_paper_run(
                 kanban_task_id.strip(),
                 paper_dir.strip(),
                 notes.strip(),
+                json.dumps(companions),
                 now,
                 now,
             ),

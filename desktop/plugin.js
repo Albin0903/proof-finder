@@ -2145,7 +2145,7 @@ function NewProjectDialog({
   }, [open, initialMode])
 
   const createMut = useMutation({
-    mutationFn: body => rest('/projects', { method: 'POST', body, timeoutMs: 55_000 }),
+    mutationFn: body => rest('/projects', { method: 'POST', body, timeoutMs: 180_000 }),
     onSuccess: data => {
       setErrMsg('')
       onOpenChange(false)
@@ -5202,7 +5202,7 @@ function ProofDraftCard({ draftId, initialDraft, rest, launchChat, modelOverride
           referee_effort: refereeOverride?.effort || '',
           falsification_track: true
         },
-        timeoutMs: 55_000
+        timeoutMs: 180_000
       }).then(data => ({ ...data, startCampaign })),
     onSuccess: data => {
       setErrMsg('')

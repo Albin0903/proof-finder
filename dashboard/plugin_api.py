@@ -187,6 +187,7 @@ def create_project(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             challenge_code=str(payload.get("challenge_code") or ""),
             theorem_names=payload.get("theorem_names"),
             initial_solution=payload.get("initial_solution"),
+            verify_challenge=bool(payload.get("verify_challenge", True)),
         )
         return {"project": detail}
     except ValueError as exc:
@@ -473,6 +474,8 @@ def start_project_paper(project_id: str, payload: Optional[dict[str, Any]] = Bod
     paper_mod = _mod("paper_pipeline")
     body = payload or {}
     try:
+        raw_companions = body.get("companion_project_ids")
+        companions = [str(c).strip() for c in raw_companions if str(c).strip()] if isinstance(raw_companions, list) else None
         run = paper_mod.start_paper_run(
             project_id,
             start_with_referee=bool(body.get("start_with_referee", False)),
@@ -484,6 +487,7 @@ def start_project_paper(project_id: str, payload: Optional[dict[str, Any]] = Bod
             referee_provider=str(body.get("referee_provider") or ""),
             referee_effort=str(body.get("referee_effort") or ""),
             notes=str(body.get("notes") or ""),
+            companion_project_ids=companions,
         )
         return {"paper_run": run}
     except KeyError as exc:

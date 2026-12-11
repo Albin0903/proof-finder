@@ -1894,6 +1894,277 @@ def test_portable_config_and_paper_settings(pf_db, tmp_path: Path, monkeypatch):
     assert "Author: Ada Lovelace (Analytical Engine Lab)" in a_custom
 
 
+def test_init_project_challenge_compile_gate(pf_db, tmp_path: Path):
+    """init_project compile-checks Challenge.lean before freezing SHA-256 or writing SQLite rows."""
+    import hashlib
+
+    api = _load_api_module()
+    store = api._mod("store")
+    lp = api._mod("lean_project")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    build_results = [(1, "", "error: failed to synthesize noncomputable def")]
+    removed_paths: list[str] = []
+
+    class _InitFakeRunner:
+        mode = "local"
+        config = runner_mod.RunnerConfig(mode="local", workspaces_root=str(ws_root))
+
+        def expand_path(self, p: str) -> str:
+            return p
+
+        def detect_mathlib_template(self) -> str:
+            return str(tmp_path / "_base")
+
+        def run_bash(self, script, args=None, cwd=None, timeout=120):
+            if "lake-manifest.json" in script and args:
+                ws = Path(args[1])
+                (ws / "src" / "Lemmas").mkdir(parents=True, exist_ok=True)
+                (ws / "logs").mkdir(parents=True, exist_ok=True)
+                return (0, "deadbeef1234\n", "")
+            if "lake build" in script:
+                return build_results[0]
+            if "rm -rf" in script and args:
+                removed_paths.append(args[0])
+                return (0, "", "")
+            return (0, "", "")
+
+        def write_text(self, p: str, text: str) -> None:
+            path = Path(p)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode("utf-8"))
+
+        def file_sha256(self, p: str) -> str:
+            return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    fr = _InitFakeRunner()
+
+    # 1. Failing Challenge.lean build is rejected cleanly before writing to SQLite and cleans up the directory.
+    try:
+        lp.init_project(
+            project_id="broken-ch",
+            title="Broken Challenge",
+            challenge_code="import Mathlib\ntheorem bad : True := by sorry\n",
+            runner=fr,
+            db_path=pf_db,
+        )
+        assert False, "Expected ValueError when Challenge.lean fails to compile"
+    except ValueError as exc:
+        assert "failed to compile" in str(exc)
+    assert store.get_project("broken-ch", db_path=pf_db) is None
+    assert any("broken-ch" in p for p in removed_paths)
+
+    # 2. Passing Challenge.lean build freezes SHA-256 and registers the project.
+    build_results[0] = (0, "Build completed successfully", "")
+    detail = lp.init_project(
+        project_id="clean-ch",
+        title="Clean Challenge",
+        challenge_code="import Mathlib\ntheorem good : True := by sorry\n",
+        runner=fr,
+        db_path=pf_db,
+    )
+    assert detail["id"] == "clean-ch"
+    assert detail["theorem_names"] == ["good"]
+    assert store.get_project("clean-ch", db_path=pf_db) is not None
+
+
+def test_isolated_per_worker_scratch_paths(pf_db, monkeypatch):
+    """Concurrent scratch callers receive distinct src/Scratch_<id>.lean paths instead of clobbering src/Scratch.lean."""
+    api = _load_api_module()
+    tools_mod = api._mod("pf_tools")
+    store = api._mod("store")
+    store.reset_schema_cache()
+
+    class _ScratchRunner:
+        def detect_mathlib_template(self) -> str:
+            return "/tmp/pf-base"
+
+    r = _ScratchRunner()
+    ws_a, rel_a, sc_a = tools_mod._resolve_workspace_and_path({"worker_id": "worker-alpha"}, runner=r)
+    ws_b, rel_b, sc_b = tools_mod._resolve_workspace_and_path({"worker_id": "worker-beta"}, runner=r)
+    assert ws_a == "/tmp/pf-base" and ws_b == "/tmp/pf-base"
+    assert sc_a is True and sc_b is True
+    assert rel_a != rel_b
+    assert rel_a == "src/Scratch_worker_alpha.lean"
+    assert rel_b == "src/Scratch_worker_beta.lean"
+
+    # Explicit legacy default "src/Scratch.lean" also isolates by session/task id; custom paths stay respected.
+    _, rel_s1, _ = tools_mod._resolve_workspace_and_path(
+        {"rel_path": "src/Scratch.lean"},
+        runner=r,
+        kwargs={"session_id": "sess-123"},
+    )
+    assert rel_s1 == "src/Scratch_sess_123.lean"
+    _, rel_custom, _ = tools_mod._resolve_workspace_and_path({"rel_path": "src/CustomProbe.lean"}, runner=r)
+    assert rel_custom == "src/CustomProbe.lean"
+
+
+def test_disproof_records_uniform_verification_receipt(pf_db, tmp_path: Path):
+    """submit_disproof records an accepted mode='disproof' receipt without overwriting project.status='disproved'."""
+    import hashlib
+
+    api = _load_api_module()
+    store = api._mod("store")
+    lp = api._mod("lean_project")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws = tmp_path / "disproof-receipt-ws"
+    (ws / "src" / "Lemmas").mkdir(parents=True, exist_ok=True)
+    ch_text = "namespace D\ntheorem target : False := by sorry\nend D\n"
+    (ws / "Challenge.lean").write_bytes(ch_text.encode("utf-8"))
+    ch_sha = hashlib.sha256(ch_text.encode("utf-8")).hexdigest()
+
+    store.create_project(
+        project_id="disproof-rcpt",
+        title="Disproof Receipt Demo",
+        description="",
+        workspace_path=str(ws),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256=ch_sha,
+        theorem_names=["D.target"],
+        root_lemmas=[{"name": "D.target", "module_path": "src/Main.lean", "statement": "theorem target : False"}],
+        db_path=pf_db,
+    )
+
+    class _DisproofRunner:
+        mode = "local"
+        config = runner_mod.RunnerConfig(mode="local")
+
+        def file_sha256(self, p: str) -> str:
+            return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+        def write_text(self, p: str, text: str) -> None:
+            path = Path(p)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode("utf-8"))
+
+        def run_bash(self, script, args=None, cwd=None, timeout=30):
+            if "lake build" in script:
+                return (0, "Build completed successfully", "")
+            if "lake env lean --stdin" in script:
+                return (0, "'D.refute' depends on axioms: [propext, Classical.choice, Quot.sound]", "")
+            return (0, "", "")
+
+    res = lp.submit_disproof(
+        project_id="disproof-rcpt",
+        code="import Challenge\nnamespace D\ntheorem refute : ¬ False := id\nend D\n",
+        disproof_theorem="D.refute",
+        witness_summary="Direct refutation",
+        runner=_DisproofRunner(),
+        db_path=pf_db,
+    )
+    assert res["accepted"] is True
+    assert res["verification"]["mode"] == "disproof"
+    assert res["verification"]["status"] == "accepted"
+    assert res["verification"]["challenge_sha256"] == ch_sha
+    assert (ws / "logs" / "disproof-D.refute.log").exists()
+
+    detail = store.get_project_detail("disproof-rcpt", db_path=pf_db)
+    assert detail["status"] == "disproved"
+    assert detail["lemmas"][0]["status"] == "disproved"
+    assert detail["verifications"][0]["mode"] == "disproof"
+    assert detail["verifications"][0]["status"] == "accepted"
+
+
+def test_phase_c_multi_workspace_companion_projects(pf_db, tmp_path: Path, monkeypatch):
+    """Phase C paper runs persist companion_project_ids and inject all companion briefs into Author and Referee prompts."""
+    api = _load_api_module()
+    store = api._mod("store")
+    camp_mod = api._mod("campaigns")
+    paper_mod = api._mod("paper_pipeline")
+    runner_mod = api._mod("runner")
+    store.reset_schema_cache()
+
+    ws_main = tmp_path / "ws-main"
+    ws_comp = tmp_path / "ws-comp"
+    ws_main.mkdir(parents=True, exist_ok=True)
+    ws_comp.mkdir(parents=True, exist_ok=True)
+    (ws_main / "Challenge.lean").write_bytes(b"theorem main_thm : True := by sorry\n")
+    (ws_comp / "Challenge.lean").write_bytes(b"theorem companion_thm : 1 + 1 = 2 := by sorry\n")
+
+    store.create_project(
+        project_id="multi-main",
+        title="Main Workspace",
+        description="",
+        workspace_path=str(ws_main),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="1" * 64,
+        theorem_names=["main_thm"],
+        root_lemmas=[{"name": "main_thm", "statement": "theorem main_thm : True"}],
+        db_path=pf_db,
+    )
+    store.create_project(
+        project_id="multi-comp",
+        title="Companion Workspace",
+        description="",
+        workspace_path=str(ws_comp),
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="2" * 64,
+        theorem_names=["companion_thm"],
+        root_lemmas=[{"name": "companion_thm", "statement": "theorem companion_thm : 1 + 1 = 2"}],
+        db_path=pf_db,
+    )
+    v_comp = store.create_verification(
+        project_id="multi-comp",
+        mode="paranoid",
+        challenge_sha256="2" * 64,
+        solution_sha256="3" * 64,
+        log_path=str(ws_comp / "logs" / "comparator-paranoid.log"),
+        db_path=pf_db,
+    )
+    store.finish_verification(
+        verification_id=v_comp["id"],
+        status="accepted",
+        exit_code=0,
+        kernels=["nanoda", "lean-default", "con-leche", "con-ron"],
+        output_tail="Your solution is okay!",
+        db_path=pf_db,
+    )
+
+    dispatched: list[dict] = []
+
+    def _fake_dispatch(run, *, title, body, model, provider, effort):
+        dispatched.append({"title": title, "body": body})
+        return f"task-{len(dispatched)}"
+
+    monkeypatch.setattr(paper_mod, "_dispatch_paper_task", _fake_dispatch)
+    monkeypatch.setattr(camp_mod, "_active_profile_name", lambda: "default")
+
+    r_local = runner_mod.LeanRunner(runner_mod.RunnerConfig(mode="local"))
+    run = paper_mod.start_paper_run(
+        "multi-main",
+        companion_project_ids=["multi-comp", "multi-main", "multi-comp"],
+        runner=r_local,
+        db_path=pf_db,
+    )
+    assert run["companion_project_ids"] == ["multi-comp"]
+    assert len(dispatched) == 1
+    assert "Companion Verified Workspaces" in dispatched[0]["body"]
+    assert "multi-comp" in dispatched[0]["body"]
+    assert "2" * 64 in dispatched[0]["body"]
+    assert "theorem companion_thm : 1 + 1 = 2 := by sorry" in dispatched[0]["body"]
+
+    # Referee prompt built from brief also carries the companion workspace audit block.
+    brief = paper_mod._collect_project_brief(
+        "multi-main",
+        r_local,
+        companion_project_ids=run["companion_project_ids"],
+        db_path=pf_db,
+    )
+    ref_prompt = paper_mod._build_referee_prompt(brief, revision_round=0, runner=r_local)
+    assert "Audit EVERY companion workspace" in ref_prompt
+    assert "multi-comp" in ref_prompt
+    assert "con-ron" in ref_prompt
+
+
+
 
 
 
