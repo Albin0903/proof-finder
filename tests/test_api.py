@@ -421,13 +421,13 @@ def test_kanban_campaign_lifecycle_auto_advance_and_pause(pf_db, monkeypatch):
     assert r_pause.json()["campaign"]["status"] == "paused"
     assert tasks[t3]["status"] == "archived"
 
-    # 7. Live config update (bump workers to 10, max rounds to 12) + spawn extra parallel worker!
+    # 7. Live config update (bump workers to 16, max rounds to 12) + spawn extra parallel worker!
     r_cfg = client.patch(
         "/api/plugins/proof-finder/projects/camp-demo/campaign/config",
-        json={"workers_per_round": 10, "max_rounds": 12},
+        json={"workers_per_round": 16, "max_rounds": 12},
     )
     assert r_cfg.status_code == 200
-    assert r_cfg.json()["campaign"]["workers_per_round"] == 10
+    assert r_cfg.json()["campaign"]["workers_per_round"] == 16
     assert r_cfg.json()["campaign"]["max_rounds"] == 12
 
     r_spawn = client.post(

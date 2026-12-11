@@ -2816,7 +2816,7 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
   const qc = useQueryClient()
   const camp = project?.campaign || null
   const [maxRounds, setMaxRounds] = useState(() => camp?.max_rounds || 5)
-  const [workersPerRound, setWorkersPerRound] = useState(() => camp?.workers_per_round || 3)
+  const [workersPerRound, setWorkersPerRound] = useState(() => camp?.workers_per_round || 8)
   const [maxCostUsd, setMaxCostUsd] = useState(() => Number(camp?.max_cost_usd || 0))
   const [plateauRounds, setPlateauRounds] = useState(() => (camp?.plateau_rounds ?? 2))
   const [blindMode, setBlindMode] = useState(() => Boolean(camp?.blind))
@@ -3142,7 +3142,7 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
                     className: 'flex items-center gap-1.5 text-[0.7rem] text-(--ui-text-tertiary)',
                     children: [
                       jsx(Tip, {
-                        label: 'Parallel cloud-model workers per round (up to 10). Changes apply live to the next wave & round.',
+                        label: 'Parallel workers per round (up to 16, subject to Hermes delegation limits). Changes apply live to the next wave & round.',
                         children: jsxs('label', {
                           className: 'inline-flex items-center gap-1',
                           children: [
@@ -3157,7 +3157,7 @@ function CampaignControlStrip({ project, selectedLemma, modelOverride, rest, onR
                               },
                               'aria-label': 'Workers per round',
                               className: 'h-7 rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) px-1.5 text-xs text-(--ui-text-primary)',
-                              children: [1, 2, 3, 4, 6, 8, 10].map(n => jsx('option', { value: n, children: String(n) }, n))
+                              children: [1, 2, 3, 4, 6, 8, 10, 12, 14, 16].map(n => jsx('option', { value: n, children: String(n) }, n))
                             })
                           ]
                         })
@@ -5136,7 +5136,7 @@ function ProofDraftCard({ draftId, initialDraft, rest, launchChat, modelOverride
   const [title, setTitle] = useState(draft?.title || '')
   const [code, setCode] = useState(draft?.challenge_code || '')
   const [maxRounds, setMaxRounds] = useState(6)
-  const [workersPerRound, setWorkersPerRound] = useState(6)
+  const [workersPerRound, setWorkersPerRound] = useState(8)
   const [plateauRounds, setPlateauRounds] = useState(3)
   const [phaseMode, setPhaseMode] = useState('research')
   const [refereeOverride, setRefereeOverride] = useState(() => {
@@ -5387,7 +5387,7 @@ function ProofDraftCard({ draftId, initialDraft, rest, launchChat, modelOverride
                     value: workersPerRound,
                     onChange: e => setWorkersPerRound(Number(e.target.value)),
                     className: 'h-6 rounded border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) px-1.5 text-xs text-(--ui-text-primary)',
-                    children: [2, 3, 4, 6].map(n => jsx('option', { value: n, children: String(n) }, n))
+                    children: [2, 3, 4, 6, 8, 10, 12, 14, 16].map(n => jsx('option', { value: n, children: String(n) }, n))
                   })
                 ]
               }),

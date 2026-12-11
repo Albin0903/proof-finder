@@ -589,6 +589,9 @@ if command -v bwrap >/dev/null 2>&1; then
     --chdir /tmp \
     -- /bin/sh -c : </dev/null >/dev/null 2>&1; then
     use_bwrap=1
+  else
+    echo "Installed bwrap cannot create a sandbox; refusing unisolated execution." >&2
+    exit 1
   fi
 fi
 if [ "$use_bwrap" -eq 1 ]; then

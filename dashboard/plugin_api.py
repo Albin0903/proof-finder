@@ -135,7 +135,7 @@ def lock_draft(draft_id: str, payload: Optional[dict[str, Any]] = Body(default=N
             campaign = camp_mod.start_campaign(
                 project["id"],
                 max_rounds=int(body.get("max_rounds") or 6),
-                workers_per_round=int(body.get("workers_per_round") or 6),
+                workers_per_round=int(body.get("workers_per_round") or 8),
                 max_cost_usd=float(body.get("max_cost_usd") or 0.0),
                 plateau_rounds=int(body["plateau_rounds"]) if body.get("plateau_rounds") is not None else 3,
                 model_override=str(body.get("model_override") or ""),
@@ -237,7 +237,7 @@ def start_project_campaign(project_id: str, payload: Optional[dict[str, Any]] = 
         camp = camp_mod.start_campaign(
             project_id,
             max_rounds=int(body.get("max_rounds") or 5),
-            workers_per_round=int(body.get("workers_per_round") or 3),
+            workers_per_round=int(body.get("workers_per_round") or 8),
             max_cost_usd=float(body.get("max_cost_usd") or 0.0),
             plateau_rounds=int(body["plateau_rounds"]) if body.get("plateau_rounds") is not None else 2,
             model_override=str(body.get("model_override") or ""),

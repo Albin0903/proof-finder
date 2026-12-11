@@ -440,9 +440,9 @@ def _build_research_generator_prompt(project: dict[str, Any], campaign: dict[str
         [
             "",
             "## Plan for This Round",
-            f"1. Read `Challenge.lean` via `proof_status(project_id='{project['id']}', file='Challenge.lean')` and any `needs_revision` manuscript via `proof_status(project_id='{project['id']}', manuscript_id=<id>)`.",
-            "2. Run fast computational/structural probes with `math_python` to understand the object, test extreme cases, and search for constructions or obstructions.",
-            f"3. Dispatch up to {campaign['workers_per_round']} parallel `delegate_task` researchers on distinct mathematical architectures (or targeted gap-repairs).",
+            f"1. Read `Challenge.lean` via `proof_status(project_id='{project['id']}', file='Challenge.lean')` and inspect any needs_revision manuscript using its actual numeric ID.",
+            f"2. Before your own experiments, dispatch one delegate_task batch of up to {campaign['workers_per_round']} distinct investigations. Give each a concrete target and short output budget. Use fewer if targets overlap. Skip delegation if the exact proof is already checked.",
+            "3. While researchers work, check the attempt ledger for duplication. Assign computational probes to the workers. Prioritize a complete checked solution over further exploration. Never run two writers on one lemma.",
             "4. Save every complete, falsification-tested proof candidate via `proof_write_manuscript(project_id=..., status='under_review', ...)` (and record refuted dead-ends via `proof_record_attempt`).",
             "5. If no cross-model referee is configured, run a fresh Adversarial Referee subagent to call `proof_review_manuscript` on every `under_review` manuscript.",
         ]
@@ -1729,7 +1729,7 @@ def start_campaign(
     project_id: str,
     *,
     max_rounds: int = 5,
-    workers_per_round: int = 3,
+    workers_per_round: int = 8,
     max_cost_usd: float = 0.0,
     plateau_rounds: int = 2,
     model_override: str = "",
@@ -1825,7 +1825,7 @@ def continue_campaign(
         return start_campaign(
             project_id,
             max_rounds=max(1, add_rounds),
-            workers_per_round=workers_per_round or 3,
+            workers_per_round=workers_per_round or 8,
             max_cost_usd=max_cost_usd or 0.0,
             plateau_rounds=plateau_rounds if plateau_rounds is not None else 2,
             phase=phase or "direct",
@@ -1936,7 +1936,7 @@ def update_campaign_config(
     next_max = max_rounds
     if next_max is not None:
         next_max = max(int(camp["current_round"]), min(int(next_max), 200))
-    next_workers = max(1, min(int(workers_per_round), 10)) if workers_per_round is not None else None
+    next_workers = max(1, min(int(workers_per_round), 16)) if workers_per_round is not None else None
     updated = store.update_campaign(
         camp["id"],
         workers_per_round=next_workers,

@@ -19,8 +19,8 @@ For Phase C paper compilation, install [`tectonic`](https://tectonic-typesetting
 
 ### Docker containers & Ubuntu 24.04 AppArmor (`bwrap`)
 
-`math_python` automatically falls back to a temporary-directory subprocess if `bwrap` is absent or
-cannot create namespaces, but `lake comparator` (`proof_verify`) requires a working `bwrap` sandbox.
+`math_python` automatically falls back to a temporary-directory subprocess only if `bwrap` is absent.
+An installed but unusable sandbox blocks execution. Likewise, `lake comparator` (`proof_verify`) requires a working `bwrap` sandbox.
 
 When running Hermes inside a hardened Docker container on Ubuntu 24.04+
 (`kernel.apparmor_restrict_unprivileged_userns = 1`), `bwrap` can fail even when installed:

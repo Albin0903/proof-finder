@@ -9,6 +9,11 @@ Use this workflow when driving or participating in a Lean 4 proof discovery proj
 
 ## Ground Rules
 
+- As coordinator, use proof_status with the supplied project ID before delegation. Do not locate projects by filesystem search.
+- Before calling delegate_task, inspect every goal and context in the entire batch. Use concrete project IDs and lemma names. Never include template markers, angle-bracket placeholders or example calls with missing arguments. Describe outputs in plain language. Each worker should check its proposed module in isolated scratch and return source plus diagnostics. The coordinator submits the best checked module once via proof_submit_lemma using the actual source as code.
+- If validation rejects a batch before launch, rewrite the offending goals in plain language, check all tasks again and retry the corrected batch once. Report dispatch only after the tool confirms it.
+
+
 - **Use ONLY `proof-finder` tools (`lean_search`, `lean_check`, `lean_goal`, `math_python`, `proof_*`) for all Lean 4, Mathlib, and numerical/symbolic experimentation.** Do NOT invoke `lean`, `lake`, `wsl`, `bwrap`, `rg`, or `python -c` via `terminal`, do NOT call `execute_code`, do NOT write temporary `.lean` probe files on disk, and do NOT load unrelated Lean or Windows/WSL interop skills.
 - Use `math_python(code=...)` for fast sandboxed numerical conjectures, counterexample searches, symbolic algebra, linear algebra, or SMT checks (`sympy`, `numpy`, `mpmath`, `z3` when installed, else Python stdlib; read-only networkless `bwrap` sandbox).
 - Never edit `Challenge.lean`, `comparator.json`, `lakefile.toml`, or `lake-manifest.json`.
